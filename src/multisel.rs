@@ -44,7 +44,7 @@ impl App {
 
     pub fn set_selection(&mut self, items: Vec<Sel>) {
         let mut v: Vec<Sel> = vec![];
-        for s in items {
+        for s in self.with_group_mates(items) {
             if s != Sel::None && !v.contains(&s) {
                 v.push(s);
             }
@@ -64,8 +64,9 @@ impl App {
             return;
         }
         let mut v = self.selection();
-        if let Some(i) = v.iter().position(|x| *x == s) {
-            v.remove(i);
+        if v.contains(&s) {
+            let out = self.with_group_mates(vec![s]);
+            v.retain(|x| !out.contains(x));
         } else {
             v.push(s);
         }
@@ -86,6 +87,7 @@ impl App {
                 v.extend((0..self.project.tracks.len()).map(Sel::Track));
                 v.extend((0..self.project.vias.len()).map(Sel::Via));
                 v.extend((0..self.project.texts.len()).map(Sel::Text));
+                v.extend((0..self.project.holes.len()).map(Sel::Hole));
             }
         }
         let n = v.len();
@@ -103,6 +105,7 @@ impl App {
             Sel::Via(i) => i < p.vias.len(),
             Sel::Text(i) => i < p.texts.len(),
             Sel::Zone(i) => i < p.zones.len(),
+            Sel::Hole(i) => i < p.holes.len(),
             Sel::Note(i) => i < p.notes.len(),
             Sel::None => false,
         };
@@ -172,6 +175,13 @@ impl App {
                         v.push(Sel::Via(i));
                     }
                 }
+                for (i, h) in self.project.holes.iter().enumerate() {
+                    let r2 = h.drill / 2.0;
+                    let bb = (h.pos.0 - r2, h.pos.1 - r2, h.pos.0 + r2, h.pos.1 + r2);
+                    if (touching && box_touch(bb, r)) || (!touching && box_in(bb, r)) {
+                        v.push(Sel::Hole(i));
+                    }
+                }
                 for (i, t) in self.project.texts.iter().enumerate() {
                     let bb = crate::font::bbox(t);
                     if (touching && box_touch(bb, r)) || (!touching && box_in(bb, r)) {
@@ -211,7 +221,9 @@ impl App {
     /// moved wire ends stretch to follow.
     pub fn start_sch_group_drag(&mut self, start: (i32, i32)) {
         self.checkpoint();
-        let sel = self.selection();
+        self.expand_selection();
+        let mut sel = self.selection();
+        sel.extend(self.internal_wiring(&sel, false));
         let ids: HashSet<u32> = sel.iter().filter_map(|s| if let Sel::Comp(id) = s { Some(*id) } else { None }).collect();
         let wires: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Wire(i) = s { Some(*i) } else { None }).collect();
         let labels: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Label(i) = s { Some(*i) } else { None }).collect();
@@ -314,7 +326,9 @@ impl App {
 
     /// Start moving everything selected on the board. Track ends on moved pads follow.
     pub fn start_pcb_group_drag(&mut self, start: (f32, f32)) {
-        let sel = self.selection();
+        self.expand_selection();
+        let mut sel = self.selection();
+        sel.extend(self.internal_wiring(&sel, true));
         let ids: HashSet<u32> = sel.iter().filter_map(|s| if let Sel::Comp(id) = s { Some(*id) } else { None }).collect();
         let tracks: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Track(i) = s { Some(*i) } else { None }).collect();
         let vias: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Via(i) = s { Some(*i) } else { None }).collect();
@@ -358,12 +372,19 @@ impl App {
         let texts_sel: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Text(i) = s { Some(*i) } else { None }).collect();
         let text_moves: Vec<(usize, (f32, f32))> =
             self.project.texts.iter().enumerate().filter(|(i, _)| texts_sel.contains(i)).map(|(i, t)| (i, t.pos)).collect();
+        let hole_moves: Vec<(usize, (f32, f32))> =
+            self.project.holes.iter().enumerate().filter(|(i, _)| sel.contains(&Sel::Hole(*i))).map(|(i, h)| (i, h.pos)).collect();
         self.checkpoint();
-        self.drag = Some(Drag::PcbGroup { start, comps, tracks: track_moves, vias: via_moves, texts: text_moves });
+        self.drag = Some(Drag::PcbGroup { start, comps, tracks: track_moves, vias: via_moves, texts: text_moves, holes: hole_moves });
     }
 
     pub fn drag_pcb_group(&mut self, d: &Drag, s: (f32, f32)) {
-        let Drag::PcbGroup { start, comps, tracks, vias, texts } = d else { return };
+        let Drag::PcbGroup { start, comps, tracks, vias, texts, holes } = d else { return };
+        for &(i, orig) in holes {
+            if let Some(h) = self.project.holes.get_mut(i) {
+                h.pos = (orig.0 + s.0 - start.0, orig.1 + s.1 - start.1);
+            }
+        }
         for &(i, orig) in texts {
             if let Some(t) = self.project.texts.get_mut(i) {
                 t.pos = (orig.0 + s.0 - start.0, orig.1 + s.1 - start.1);
@@ -392,8 +413,15 @@ impl App {
 
     /// Turn the whole selection a quarter turn around its centre (R with several items selected).
     pub fn rotate_group(&mut self) {
-        let sel = self.selection();
         self.checkpoint();
+        self.rotate_group_now();
+    }
+
+    /// `rotate_group` without recording an undo step.
+    pub fn rotate_group_now(&mut self) {
+        self.expand_selection();
+        let mut sel = self.selection();
+        sel.extend(self.internal_wiring(&sel, self.mode == crate::app::Mode::Pcb));
         if self.mode == crate::app::Mode::Pcb {
             let ids: HashSet<u32> = sel.iter().filter_map(|s| if let Sel::Comp(id) = s { Some(*id) } else { None }).collect();
             let tr: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Track(i) = s { Some(*i) } else { None }).collect();
@@ -421,6 +449,8 @@ impl App {
                     pts.push(t.pos);
                 }
             }
+            let ho: HashSet<usize> = sel.iter().filter_map(|s| if let Sel::Hole(i) = s { Some(*i) } else { None }).collect();
+            pts.extend(self.project.holes.iter().enumerate().filter(|(i, _)| ho.contains(i)).map(|(_, h)| h.pos));
             if pts.is_empty() {
                 return;
             }
@@ -453,6 +483,11 @@ impl App {
             for (i, v) in self.project.vias.iter_mut().enumerate() {
                 if vi.contains(&i) {
                     v.pos = rot(v.pos);
+                }
+            }
+            for (i, h) in self.project.holes.iter_mut().enumerate() {
+                if ho.contains(&i) {
+                    h.pos = rot(h.pos);
                 }
             }
             for (i, t) in self.project.texts.iter_mut().enumerate() {
@@ -547,6 +582,12 @@ impl App {
         let vias = take(|s| if let Sel::Via(i) = s { Some(*i) } else { None });
         let texts = take(|s| if let Sel::Text(i) = s { Some(*i) } else { None });
         let notes = take(|s| if let Sel::Note(i) = s { Some(*i) } else { None });
+        let holes = take(|s| if let Sel::Hole(i) = s { Some(*i) } else { None });
+        let mut i = 0;
+        self.project.holes.retain(|_| {
+            i += 1;
+            !holes.contains(&(i - 1))
+        });
         let mut i = 0;
         self.project.notes.retain(|_| {
             i += 1;

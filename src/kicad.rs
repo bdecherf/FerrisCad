@@ -180,7 +180,8 @@ fn project_files(path: &Path) -> (Option<PathBuf>, Option<PathBuf>, String) {
         (path.to_path_buf(), stem)
     } else {
         (
-            path.parent().map(|p| p.to_path_buf()).unwrap_or_default(),
+            // A bare file name has an empty parent, which can't be listed: use ".".
+            path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf(),
             path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
         )
     };
@@ -248,10 +249,14 @@ pub fn import(path: &Path) -> Result<Imported, String> {
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
     {
-        let cl = v["net_settings"]["classes"]
-            .as_array()
-            .and_then(|a| a.iter().find(|c| c["name"] == "Default").or(a.first()))
-            .and_then(|c| c["clearance"].as_f64());
+        let class = v["net_settings"]["classes"].as_array().and_then(|a| a.iter().find(|c| c["name"] == "Default").or(a.first()));
+        // New vias get the project's own size.
+        if let Some((s, d)) = class.and_then(|c| Some((c["via_diameter"].as_f64()?, c["via_drill"].as_f64()?))) {
+            if d > 0.0 && s > d {
+                (p.board.via_size, p.board.via_drill) = (s as f32, d as f32);
+            }
+        }
+        let cl = class.and_then(|c| c["clearance"].as_f64());
         if let Some(cl) = cl {
             p.board.clearance = cl as f32;
             notes.push(format!("Using the project's clearance rule: {:.2} mm.", cl));
@@ -287,7 +292,10 @@ pub fn import(path: &Path) -> Result<Imported, String> {
 struct Inst<'a> {
     /// Part type saved by a FerrisCad export.
     fc_kind: Option<Kind>,
+    /// Group saved by a FerrisCad export.
+    group_id: u32,
     lcsc: String,
+    sim: Option<SimModel>,
     lib_id: String,
     at: (f32, f32, f32),
     mirror: String,
@@ -384,6 +392,8 @@ fn add_drawing(p: &mut Project, reference: String, value: String, cu: Custom, po
         custom: Some(Box::new(cu)),
         lcsc: String::new(),
         fp_over: None,
+        sim: None,
+        group_id: 0,
     });
 }
 
@@ -483,7 +493,10 @@ fn import_schematic(root: &Sx, p: &mut Project, notes: &mut Vec<String>, off: (f
             continue;
         }
         let pos_of = |name: &str| prop(s, name).filter(|x| !x.hidden()).and_then(|x| x.get("at")).map(|a| (a.num(1) + off.0, a.num(2) + off.1));
+        let field = |n: &str| prop(s, n).map(|x| x.arg(2).trim().to_string()).unwrap_or_default();
+        let sim = Some(SimModel { library: field("Sim.Library"), name: field("Sim.Name"), pins: field("Sim.Pins") }).filter(|m| !m.library.is_empty());
         let inst = Inst {
+            sim,
             lib: libs.get(&lib_id).copied(),
             lib_id: lib_id.clone(),
             at,
@@ -491,6 +504,7 @@ fn import_schematic(root: &Sx, p: &mut Project, notes: &mut Vec<String>, off: (f
             unit: s.get("unit").map(|u| u.num(1) as i32).unwrap_or(1),
             footprint: prop(s, "Footprint").map(|x| x.arg(2).to_string()).unwrap_or_default(),
             fc_kind: prop(s, "FerrisCad_Kind").and_then(|x| serde_json::from_str::<Kind>(&format!("\"{}\"", x.arg(2))).ok()),
+            group_id: prop(s, "FerrisCad_Group").and_then(|x| x.arg(2).parse().ok()).unwrap_or(0),
             lcsc: ["LCSC", "LCSC Part", "LCSC Part #", "LCSC#", "JLCPCB Part #", "JLC", "JLCPCB"]
                 .iter()
                 .find_map(|n| prop(s, n).map(|x| x.arg(2).trim().to_string()).filter(|v| !v.is_empty()))
@@ -572,6 +586,8 @@ fn import_schematic(root: &Sx, p: &mut Project, notes: &mut Vec<String>, off: (f
             custom: Some(Box::new(cu)),
             lcsc: first.lcsc.clone(),
             fp_over: None,
+            sim: first.sim.clone().map(Box::new),
+            group_id: first.group_id,
         });
     }
     for w in root.all("wire") {
@@ -903,6 +919,58 @@ pub fn footprint_geometry(fp: &Sx, angle: f32, pad_net: &dyn Fn(&Sx) -> String) 
     (pads, nets, silk, silk_circles)
 }
 
+/// Filled polygons a footprint draws on the outer copper layers, rotated by the footprint angle.
+pub fn footprint_copper(fp: &Sx, angle: f32) -> Vec<CPoly> {
+    fp.all("fp_poly")
+        .filter_map(|g| {
+            let back = match g.get("layer")?.arg(1) {
+                "F.Cu" => false,
+                "B.Cu" => true,
+                _ => return None,
+            };
+            let mut pts = vec![];
+            for item in g.get("pts")?.list() {
+                match item.head() {
+                    "xy" => pts.push(rot_ccw((item.num(1), item.num(2)), angle)),
+                    "arc" => {
+                        if let (Some(a), Some(m), Some(b)) = (item.xy("start"), item.xy("mid"), item.xy("end")) {
+                            pts.extend(arc_pts(a, m, b).into_iter().map(|q| rot_ccw(q, angle)));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(CPoly { pts, back }).filter(|c| c.pts.len() >= 3)
+        })
+        .collect()
+}
+
+/// The holes of a footprint whose pads are all non-plated.
+fn mounting_holes(fp: &Sx, at: (f32, f32), angle: f32) -> Vec<Hole> {
+    if fp.all("pad").any(|pad| pad.arg(2) != "np_thru_hole") {
+        return vec![];
+    }
+    // The courtyard circle, when there is one, is the room left for the screw head.
+    let courtyard = fp
+        .all("fp_circle")
+        .filter(|g| g.get("layer").map_or(false, |l| l.arg(1).ends_with("CrtYd")))
+        .filter_map(|g| Some((g.xy("center")?, g.xy("end")?)))
+        .map(|(c, e)| 2.0 * (e.0 - c.0).hypot(e.1 - c.1))
+        .reduce(f32::max);
+    let single = fp.all("pad").count() == 1;
+    fp.all("pad")
+        .filter_map(|pad| {
+            let drill = pad.get("drill")?.list().iter().skip(1).find_map(|x| x.atom().parse::<f32>().ok())?;
+            if drill <= 0.0 {
+                return None;
+            }
+            let rel = rot_ccw(pad.xy("at").unwrap_or_default(), angle);
+            let head = courtyard.filter(|_| single).unwrap_or(drill * 2.0).max(drill);
+            Some(Hole { pos: (at.0 + rel.0, at.1 + rel.1), drill, head })
+        })
+        .collect()
+}
+
 fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: bool) {
     let mut net_names: HashMap<String, String> = HashMap::new();
     for n in root.all("net") {
@@ -935,6 +1003,15 @@ fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: b
             .unwrap_or_default();
         let (pads, nets, silk, silk_circles) = footprint_geometry(fp, at.2, &pad_net);
         let fp_name = fp.arg(1).to_string();
+        // A footprint made of non-plated holes only is a mounting hole.
+        if pads.is_empty() {
+            let found = mounting_holes(fp, (at.0, at.1), at.2);
+            if !found.is_empty() {
+                p.holes.extend(found);
+                // A schematic symbol for it keeps no board footprint of its own.
+                continue;
+            }
+        }
         let target = p.components.iter_mut().find(|c| !c.kind.is_power() && c.reference == reference);
         match target {
             Some(c) => {
@@ -944,6 +1021,7 @@ fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: b
                 cu.pads = pads;
                 cu.silk = silk;
                 cu.silk_circles = silk_circles;
+                cu.copper = footprint_copper(fp, at.2);
                 if cu.footprint.is_empty() {
                     cu.footprint = fp_name;
                 }
@@ -957,7 +1035,7 @@ fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: b
                 let n = pads.len() as i32;
                 let pos = (200 + (row % 6) * 200, 200 + (row / 6) * (n * 10 + 80).max(120));
                 row += 1;
-                let mut cu = Custom { lib: "board only".into(), footprint: fp_name, pads, silk, silk_circles, ..Default::default() };
+                let mut cu = Custom { lib: "board only".into(), footprint: fp_name, pads, silk, silk_circles, copper: footprint_copper(fp, at.2), ..Default::default() };
                 cu.polys.push((vec![(-20.0, -10.0), (20.0, -10.0), (20.0, (n * 10) as f32), (-20.0, (n * 10) as f32)], true));
                 cu.boxes.push((-40, -10, 20, n * 10));
                 for (i, (num, net)) in nets.iter().enumerate() {
@@ -984,6 +1062,8 @@ fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: b
                     custom: Some(Box::new(cu)),
                     lcsc: String::new(),
                     fp_over: None,
+                    sim: None,
+                    group_id: 0,
                 });
             }
         }
@@ -1015,9 +1095,18 @@ fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: b
             p.tracks.push(Track { a: q[0], b: q[1], width: w, layer: l });
         }
     }
+    // Filled vias: listed in FerrisCad's group, or flagged on the via by newer KiCad versions.
+    let filled_ids: std::collections::HashSet<&str> = root
+        .all("group")
+        .filter(|g| g.arg(1) == KICAD_FILLED_GROUP)
+        .filter_map(|g| g.get("members"))
+        .flat_map(|m| (1..m.list().len()).map(move |i| m.arg(i)))
+        .collect();
     for v in root.all("via") {
         if let Some(a) = v.xy("at") {
-            p.vias.push(Via { pos: a, size: v.get("size").map_or(0.8, |s| s.num(1)) });
+            let id = v.get("uuid").map_or("", |u| u.arg(1));
+            let filled = filled_ids.contains(id) || v.get("filling").map_or(false, |f| f.arg(1) == "yes");
+            p.vias.push(Via { pos: a, size: v.get("size").map_or(0.8, |s| s.num(1)), drill: v.get("drill").map_or(0.0, |s| s.num(1)), filled });
         }
     }
     // Free text on the board (silkscreen or copper).
@@ -1041,7 +1130,7 @@ fn import_board(root: &Sx, p: &mut Project, notes: &mut Vec<String>, pcb_only: b
         let rot = (((360.0 - angle) / 90.0).round() as i32).rem_euclid(4) as u8;
         let text = g.arg(1).replace("\\n", " ");
         if !text.trim().is_empty() {
-            p.texts.push(BoardText { text, pos: (at.num(1), at.num(2)), size, rot, layer });
+            p.texts.push(BoardText { text, pos: (at.num(1), at.num(2)), size, rot, layer, group_id: 0 });
         }
     }
     // Board outline from the Edge.Cuts drawings.

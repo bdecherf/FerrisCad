@@ -338,6 +338,21 @@ fn build_scene(app: &App, zones: &crate::pcb::ZoneTris) -> Scene {
             }
         }
     }
+    // Copper drawn by footprints (under the solder mask, like tracks).
+    if cam.show_tracks {
+        for (pts, back) in p.components.iter().filter(|c| c.has_fp()).flat_map(|c| c.board_copper()) {
+            let (z, up) = if back { (-0.012, false) } else { (BOARD_T + 0.008, true) };
+            let mut tris = vec![];
+            crate::pcb::scan_fill(&pts, &mut tris);
+            for t in tris {
+                let q: [V3; 3] = [w(t[0].0, t[0].1, z), w(t[1].0, t[1].1, z), w(t[2].0, t[2].1, z)];
+                // Face the viewer whatever the winding of the triangle.
+                let ccw = (t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[1].1 - t[0].1) * (t[2].0 - t[0].0) < 0.0;
+                let q = if ccw == up { q } else { [q[0], q[2], q[1]] };
+                sc.tris.push(Tri { p: q, n: [0.0, 0.0, if up { 1.0 } else { -1.0 }], c: Color32::from_rgb(52, 140, 72) });
+            }
+        }
+    }
     // Pads (gold) and holes.
     let gold = Color32::from_rgb(214, 178, 88);
     let hole = Color32::from_rgb(20, 20, 20);
@@ -362,7 +377,14 @@ fn build_scene(app: &App, zones: &crate::pcb::ZoneTris) -> Scene {
     for v in &p.vias {
         for (z, up) in [(top + 0.01, true), (-0.02, false)] {
             sc.flat_disc(v.pos.0, v.pos.1, v.size / 2.0, z, up, METAL);
-            sc.flat_disc(v.pos.0, v.pos.1, v.size * 0.22, z + if up { 0.01 } else { -0.01 }, up, hole);
+            if !v.filled {
+                sc.flat_disc(v.pos.0, v.pos.1, v.drill_mm() / 2.0, z + if up { 0.01 } else { -0.01 }, up, hole);
+            }
+        }
+    }
+    for h in &p.holes {
+        for (z, up) in [(top + 0.03, true), (-0.04, false)] {
+            sc.flat_disc(h.pos.0, h.pos.1, h.drill / 2.0, z, up, hole);
         }
     }
     // Board texts: silkscreen in white, outer copper under the mask.

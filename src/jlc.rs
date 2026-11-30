@@ -307,6 +307,108 @@ fn silk_lines(p: &Project) -> Vec<((f32, f32), (f32, f32))> {
     v
 }
 
+// ---------------------------------------------------------------- pin 1 markers
+
+/// Radius (mm) of the silkscreen dot that shows where pin 1 is.
+pub const PIN1_R: f32 = 0.25;
+
+/// Where to print the pin 1 dot of each part whose orientation matters: component index,
+/// back side, and position (`None` when no free spot is close enough).
+pub fn pin1_markers(p: &Project) -> Vec<(usize, bool, Option<(f32, f32)>)> {
+    let nl = build_netlist(p);
+    let pads = crate::checks::pad_items(p, &nl);
+    // Boxes a dot should rather avoid: part bodies and silkscreen texts.
+    let bodies: Vec<(usize, (f32, f32, f32, f32))> = p.components.iter().enumerate().filter(|(_, c)| c.has_fp()).map(|(i, c)| (i, c.pcb_bbox())).collect();
+    let mut texts: Vec<(f32, f32, f32, f32)> = p.texts.iter().map(crate::font::bbox).collect();
+    for c in p.components.iter().filter(|c| c.has_fp()) {
+        let bb = c.pcb_bbox();
+        let t = BoardText { text: c.reference.clone(), pos: ((bb.0 + bb.2) / 2.0, bb.1 - 0.8), size: 1.0, rot: 0, layer: TextLayer::SilkFront, group_id: 0 };
+        texts.push(crate::font::bbox(&t));
+    }
+    let dist = |q: (f32, f32), r: (f32, f32, f32, f32)| (r.0 - q.0).max(q.0 - r.2).max(0.0).hypot((r.1 - q.1).max(q.1 - r.3).max(0.0));
+    let mut out: Vec<(usize, bool, Option<(f32, f32)>)> = vec![];
+    for (ci, c) in p.components.iter().enumerate().filter(|(_, c)| c.has_fp()) {
+        let inf = c.info();
+        let own: Vec<&crate::checks::PadItem> = pads.iter().filter(|pd| pd.ci == ci).collect();
+        let polarized = matches!(c.kind, Kind::CapPolarized | Kind::Diode | Kind::Led | Kind::Npn | Kind::Pnp | Kind::Nmos)
+            || c.reference.starts_with('D')
+            || c.reference.starts_with('J')
+            || inf.footprint.contains("CP_");
+        if own.is_empty() || (!polarized && inf.pins.iter().filter(|x| !x.pad.is_empty()).count() <= 2) {
+            continue;
+        }
+        let back = own.iter().all(|pd| pd.back && !pd.tht);
+        let first = own.iter().find(|pd| inf.pins[pd.pi].pad == "1");
+        // Ball grid names (A8, B1...) have no pad "1": mark the A1 corner of the footprint.
+        let anchor = match first {
+            Some(pd) => pd.rect(),
+            None => {
+                let ball = |n: &str| n.starts_with(|c: char| c.is_ascii_uppercase()) && n.ends_with(|c: char| c.is_ascii_digit());
+                if !inf.pins.iter().any(|x| ball(&x.pad)) {
+                    out.push((ci, back, None));
+                    continue;
+                }
+                let balls = inf.pins.iter().filter(|x| ball(&x.pad));
+                let (x, y) = balls.fold((f32::MAX, f32::MAX), |m, x| (m.0.min(x.pad_pos.0), m.1.min(x.pad_pos.1)));
+                let r = rot_f((x, y), c.pcb_rot);
+                let q = (c.pcb_pos.0 + r.0, c.pcb_pos.1 + r.1);
+                (q.0, q.1, q.0, q.1)
+            }
+        };
+        let n = own.len() as f32;
+        let mid = own.iter().fold((0.0, 0.0), |m, pd| (m.0 + pd.pos.0 / n, m.1 + pd.pos.1 / n));
+        let a = ((anchor.0 + anchor.2) / 2.0, (anchor.1 + anchor.3) / 2.0);
+        let (hw, hh) = ((anchor.2 - anchor.0) / 2.0, (anchor.3 - anchor.1) / 2.0);
+        let len = (a.0 - mid.0).hypot(a.1 - mid.1).max(1e-3);
+        let outward = ((a.0 - mid.0) / len, (a.1 - mid.1) / len);
+        let mut best: Option<(f32, (f32, f32))> = None;
+        for gap in [0.15, 0.35, 0.6, 0.9, 1.3] {
+            for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0_f32)] {
+                let k = if dx != 0.0 && dy != 0.0 { 0.7071 } else { 1.0 };
+                let d = (PIN1_R + gap) * k;
+                let q = (a.0 + dx * (hw + d), a.1 + dy * (hh + d));
+                let bd = &p.board;
+                let m = PIN1_R + 0.15;
+                if q.0 < bd.x0 + m || q.0 > bd.x1 - m || q.1 < bd.y0 + m || q.1 > bd.y1 - m {
+                    continue;
+                }
+                // Never on a solder pad or under a screw head.
+                if pads.iter().any(|pd| (pd.tht || pd.back == back) && dist(q, pd.rect()) < PIN1_R + 0.1) {
+                    continue;
+                }
+                if p.holes.iter().any(|h| (q.0 - h.pos.0).hypot(q.1 - h.pos.1) < h.head / 2.0 + PIN1_R) {
+                    continue;
+                }
+                // Clearly next to pin 1, not to another pin.
+                if let Some(f) = first {
+                    let to1 = dist(q, f.rect());
+                    if own.iter().any(|pd| pd.pi != f.pi && dist(q, pd.rect()) < to1 + 0.1) {
+                        continue;
+                    }
+                }
+                if out.iter().any(|(_, b, m)| *b == back && m.map_or(false, |m| (q.0 - m.0).hypot(q.1 - m.1) < 2.0 * PIN1_R + 0.2)) {
+                    continue;
+                }
+                let mut score = gap * 1.5 + (1.0 - (dx * k * outward.0 + dy * k * outward.1));
+                for (i, bb) in &bodies {
+                    if dist(q, *bb) < PIN1_R {
+                        // Under its own body the dot is hidden once the part is soldered.
+                        score += if *i == ci { 2.0 } else { 3.0 };
+                    }
+                }
+                if texts.iter().any(|t| dist(q, *t) < PIN1_R + 0.1) {
+                    score += 1.0;
+                }
+                if best.map_or(true, |(s, _)| score < s) {
+                    best = Some((score, q));
+                }
+            }
+        }
+        out.push((ci, back, best.map(|b| b.1)));
+    }
+    out
+}
+
 // ---------------------------------------------------------------- zip (stored)
 
 fn zip(files: &[(String, Vec<u8>)]) -> Vec<u8> {
@@ -391,16 +493,38 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
                 let (zn, l, clr) = (nl.find(&z.net), z.layer.unwrap(), p.board.clearance);
                 z.outlines.iter().for_each(|poly| copper[i].region(poly));
                 copper[i].polarity(false);
-                for pad in conn.pads.iter().filter(|pd| pd.on(l) && (zn.is_none() || pd.net != zn)) {
+                // Carve only what comes within the clearance of this zone: clearing items further
+                // away would erase the copper of other zones on the same layer.
+                let near = |a: (f32, f32), b: (f32, f32), r: f32| {
+                    z.outlines.iter().any(|o| {
+                        crate::model::point_in_poly(a, o)
+                            || crate::model::point_in_poly(b, o)
+                            || (0..o.len()).any(|k| crate::checks::seg_seg_dist(a, b, o[k], o[(k + 1) % o.len()]) < r)
+                    })
+                };
+                for pad in conn.pads.iter().filter(|pd| pd.on(l) && (zn.is_none() || pd.net != zn) && {
+                    let (x0, y0, x1, y1) = pd.rect();
+                    let k = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                    near(pd.pos, pd.pos, 0.0) || (0..4).any(|e| near(k[e], k[(e + 1) % 4], clr))
+                }) {
                     copper[i].pad(pad.pos, pad.size, pad.round, clr);
                 }
-                for (ti, t) in p.tracks.iter().enumerate().filter(|(ti, t)| t.layer == l && (zn.is_none() || conn.track_net(*ti) != zn)) {
+                for (ti, t) in p.tracks.iter().enumerate().filter(|(ti, t)| t.layer == l && (zn.is_none() || conn.track_net(*ti) != zn) && near(t.a, t.b, t.width / 2.0 + clr)) {
                     let _ = ti;
                     copper[i].line(t.a, t.b, t.width + 2.0 * clr);
                 }
-                for (vi, v) in p.vias.iter().enumerate().filter(|(vi, _)| zn.is_none() || conn.via_net(*vi) != zn) {
+                for (vi, v) in p.vias.iter().enumerate().filter(|(vi, v)| (zn.is_none() || conn.via_net(*vi) != zn) && near(v.pos, v.pos, v.size / 2.0 + clr)) {
                     let _ = vi;
                     copper[i].pad(v.pos, (v.size, v.size), true, clr);
+                }
+                // Footprint copper has no net of its own: keep the zone clear of all of it.
+                for (pts, back) in p.components.iter().filter(|c| c.has_fp()).flat_map(|c| c.board_copper()) {
+                    let side = if back { Layer::Back } else { Layer::Front };
+                    let edges = || (0..pts.len()).map(|e| (pts[e], pts[(e + 1) % pts.len()]));
+                    if side == l && edges().any(|(a, b)| near(a, b, clr)) {
+                        copper[i].region(&pts);
+                        edges().for_each(|(a, b)| copper[i].line(a, b, 2.0 * clr));
+                    }
                 }
                 copper[i].polarity(true);
                 notes.push(format!("Zone on {} ({}) is poured with {} mm clearance around other nets; thermal reliefs aren't generated.", l.name(), z.net, clr));
@@ -408,6 +532,14 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
             Some(i) => z.polys.iter().for_each(|poly| copper[i].region(poly)),
             None => lost += 1,
         }
+    }
+    // No zone copper under the screw heads.
+    for g in copper.iter_mut() {
+        g.polarity(false);
+        for h in &p.holes {
+            g.pad(h.pos, (h.head, h.head), true, 0.0);
+        }
+        g.polarity(true);
     }
     for t in &p.tracks {
         match idx(t.layer) {
@@ -417,6 +549,9 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
     }
     if lost > 0 {
         notes.push(format!("{} track(s)/zone(s) sit on a layer this board doesn't have and were left out.", lost));
+    }
+    for (pts, back) in p.components.iter().filter(|c| c.has_fp()).flat_map(|c| c.board_copper()) {
+        copper[if back { layers.len() - 1 } else { 0 }].region(&pts);
     }
     for pad in &conn.pads {
         let front = pad.tht || !pad.back;
@@ -446,16 +581,29 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
             g.pad(v.pos, (v.size, v.size), true, 0.0);
         }
     }
+    for h in &p.holes {
+        f_mask.pad(h.pos, (h.drill, h.drill), true, 0.05);
+        b_mask.pad(h.pos, (h.drill, h.drill), true, 0.05);
+    }
     // Silkscreen and outline.
     let mut f_silk = Gerber::new();
     for (a, b) in silk_lines(p) {
         f_silk.line(a, b, 0.15);
     }
     let mut b_silk = Gerber::new();
+    for (ci, back, spot) in pin1_markers(p) {
+        match spot {
+            Some(q) => {
+                let g = if back { &mut b_silk } else { &mut f_silk };
+                g.pad(q, (2.0 * PIN1_R, 2.0 * PIN1_R), true, 0.0);
+            }
+            None => notes.push(format!("{}: no free spot for the pin 1 mark on the silkscreen.", p.components[ci].reference)),
+        }
+    }
     // Part references above each footprint, as in the board view.
     for c in p.components.iter().filter(|c| c.has_fp()) {
         let bb = c.pcb_bbox();
-        let t = BoardText { text: c.reference.clone(), pos: ((bb.0 + bb.2) / 2.0, bb.1 - 0.8), size: 1.0, rot: 0, layer: TextLayer::SilkFront };
+        let t = BoardText { text: c.reference.clone(), pos: ((bb.0 + bb.2) / 2.0, bb.1 - 0.8), size: 1.0, rot: 0, layer: TextLayer::SilkFront, group_id: 0 };
         for s in crate::font::board_strokes(&t) {
             for w in s.windows(2) {
                 f_silk.line(w[0], w[1], crate::font::stroke_width(t.size));
@@ -490,7 +638,7 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
         holes.entry(format!("{:.3}", drill_of(pad, p))).or_default().push(pad.pos);
     }
     for v in &p.vias {
-        holes.entry(format!("{:.3}", (v.size * 0.5).max(0.3))).or_default().push(v.pos);
+        holes.entry(format!("{:.3}", v.drill_mm())).or_default().push(v.pos);
     }
     let mut drl = String::from("M48\n; DRILL file from FerrisCad\nFMAT,2\nMETRIC\n");
     for (i, d) in holes.keys().enumerate() {
@@ -504,6 +652,27 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
         }
     }
     drl.push_str("M30\n");
+    // Mounting holes go in their own non-plated drill file.
+    let npth = (!p.holes.is_empty()).then(|| {
+        let mut sizes: BTreeMap<String, Vec<(f32, f32)>> = BTreeMap::new();
+        for h in &p.holes {
+            sizes.entry(format!("{:.3}", h.drill)).or_default().push(h.pos);
+        }
+        let mut s = String::from("M48\n; DRILL file from FerrisCad\n; #@! TF.FileFunction,NonPlated,1,");
+        let _ = writeln!(s, "{},NPTH\nFMAT,2\nMETRIC", layers.len());
+        for (i, d) in sizes.keys().enumerate() {
+            let _ = writeln!(s, "T{}C{}", i + 1, d);
+        }
+        s.push_str("%\nG90\nG05\n");
+        for (i, pts) in sizes.values().enumerate() {
+            let _ = writeln!(s, "T{}", i + 1);
+            for q in pts {
+                let _ = writeln!(s, "X{:.3}Y{:.3}", q.0, -q.1);
+            }
+        }
+        s.push_str("M30\n");
+        s
+    });
 
     let n = layers.len();
     let mut gerbers: Vec<(String, Vec<u8>)> = vec![];
@@ -525,8 +694,19 @@ pub fn export(p: &Project, conn: &PcbConn, dir: &Path) -> Result<Export, String>
         (format!("{}-Edge_Cuts.gm1", base), edge.finish("Profile,NP").into_bytes()),
         (format!("{}.drl", base), drl.into_bytes()),
     ]);
+    if let Some(s) = npth {
+        gerbers.push((format!("{}-NPTH.drl", base), s.into_bytes()));
+    }
     if n > 2 {
         notes.push(format!("{}-layer board: choose {} layers on JLCPCB's order page; the layer order is F.Cu, In1.Cu … B.Cu.", n, n));
+    }
+    let filled = p.vias.iter().filter(|v| v.filled).count();
+    if filled > 0 {
+        notes.push(format!(
+            "{} of {} via(s) are filled & capped: choose \"Epoxy Filled & Capped\" (or copper paste) under via covering on JLCPCB's order page. The Gerber files don't carry this setting, and the option applies to the whole board.",
+            filled,
+            p.vias.len()
+        ));
     }
     let zip_path = dir.join(format!("{}-gerbers.zip", base));
     std::fs::write(&zip_path, zip(&gerbers)).map_err(|e| e.to_string())?;

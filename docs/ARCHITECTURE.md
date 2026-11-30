@@ -52,6 +52,7 @@ quelques millisecondes, ce qui évite toute logique de mise à jour incrémental
 | `src/model.rs` | Modèle de données : bibliothèque de composants, `Component`, `Wire`, `Label`, `Track`, `Via`, `Zone`, `Board`, `Project`, construction de la netlist, lecture des valeurs (`4k7`, `100n`…), projet d'exemple. |
 | `src/sch.rs` | Canevas du schéma : dessin des symboles, fils, jonctions, étiquettes de tension ; outils sélection / fil / label / placement. |
 | `src/pcb.rs` | Canevas de la carte : empreintes, pastilles, pistes, vias, zones, chevelu (ratsnest), routage à 45°. |
+| `src/find.rs` | Recherche d'un composant (Ctrl+F) : sélection et centrage de la vue. |
 | `src/checks.rs` | ERC (règles électriques), DRC (règles de carte), connectivité cuivre, géométrie (distances segment/rectangle…). |
 | `src/sim.rs` | Simulateur DC (point de fonctionnement) par analyse nodale modifiée + Newton-Raphson. |
 | `src/ai.rs` | Assistant IA : réglages, détection (Claude Code, Ollama), appel des services, rapport texte du circuit, réponse hors-ligne, lecture des actions `[[…]]`. |
@@ -356,6 +357,23 @@ de FerrisCad, comparaison de toutes les connexions, des pistes, vias, couches et
 
 ---
 
+## 7 nonies. Groupes (`grouping.rs`)
+
+- **Modèle** : champ `group_id` (0 = aucun) de `Component`, `Note` et `BoardText`. Le groupe
+  d'un composant vaut pour le schéma et la carte ; un glisser ne déplace que les éléments de
+  la vue courante. Un groupe réduit à un seul élément est dissous par `analyze`.
+- **Sélection** : `set_selection` ajoute les membres du groupe (`with_group_mates`). Le
+  double-clic sélectionne un seul composant pour l'éditer ; les glissers et la rotation
+  réétendent la sélection (`expand_selection`).
+- **Câblage interne** : `internal_wiring` trouve les fils/étiquettes (ou pistes/vias) qui ne
+  touchent que des composants du groupe ; ils se déplacent en bloc au lieu de s'étirer.
+- Les actions IA MOVE/ROTATE/PLACE et le placement automatique respectent les groupes.
+- **Fichiers** : enregistré dans le projet ; export KiCad via la propriété de symbole
+  `FerrisCad_Group` (pas les groupes natifs de KiCad) ; les textes et annotations perdent leur groupe à
+  l'export. Test : `--group-test`.
+
+---
+
 ## 8. Interface (`app.rs`, `sch.rs`, `pcb.rs`)
 
 - egui redessine toute la fenêtre à chaque image ; l'état d'interface (outil courant,
@@ -404,3 +422,19 @@ de FerrisCad, comparaison de toutes les connexions, des pistes, vias, couches et
   piloté par l'utilisateur (« IO0 à 1 »).
 - Plus de pièces dans la bibliothèque, éditeur de symboles et d'empreintes.
 - Laisser l'IA proposer des modifications de câblage (pas seulement des valeurs).
+
+## Trous de fixation
+
+- **Modèle** : `Hole { pos, drill, head }` dans `Project::holes` (champ optionnel : les anciens
+  projets s'ouvrent tels quels). `Board::hole_drill` / `hole_head` donnent la taille des
+  nouveaux trous ; `HOLE_PRESETS` liste les vis M2 à M4.
+- **Édition** : outil `PcbTool::Hole` (H), « un trou à chaque coin », sélection `Sel::Hole`
+  (déplacement, rotation, suppression, blocs).
+- **DRC** (`hole_checks`) : trou hors du contour ou chevauchant un autre, cuivre coupé (erreur),
+  cuivre ou composant sous la tête de vis (avertissement).
+- **Fabrication** : fichier de perçage non métallisé `-NPTH.drl`, ouverture du vernis, cuivre
+  des zones retiré sous la tête de vis.
+- **KiCad** : exporté en empreinte à pastille `np_thru_hole` (cercle de courtyard = diamètre
+  dégagé). À l'import, les empreintes composées uniquement de pastilles non métallisées
+  deviennent des trous ; les trous non métallisés des autres empreintes (ergots de
+  connecteurs) restent ignorés.

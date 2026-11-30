@@ -30,6 +30,8 @@ pub struct Block {
     pub texts: Vec<BoardText>,
     #[serde(default)]
     pub notes: Vec<Note>,
+    #[serde(default)]
+    pub holes: Vec<Hole>,
 }
 
 /// A block opened in the editor: the project it replaced is kept here until it is closed.
@@ -145,6 +147,7 @@ impl Block {
             zones: self.zones.clone(),
             texts: self.texts.clone(),
             notes: self.notes.clone(),
+            holes: self.holes.clone(),
         }
     }
 
@@ -162,6 +165,7 @@ impl Block {
             zones: p.zones.clone(),
             texts: p.texts.clone(),
             notes: p.notes.clone(),
+            holes: p.holes.clone(),
         }
     }
 }
@@ -372,6 +376,11 @@ impl App {
                 blk.texts.push(t.clone());
             }
         }
+        for (i, h) in p.holes.iter().enumerate() {
+            if in_pcb(h.pos, 2.0) || explicit(&|s| *s == Sel::Hole(i)) {
+                blk.holes.push(h.clone());
+            }
+        }
         for (i, z) in p.zones.iter().enumerate() {
             let pts: Vec<(f32, f32)> = z.outlines.iter().chain(z.polys.iter()).flatten().copied().collect();
             if (net_names.contains(z.net.as_str()) && !pts.is_empty() && pts.iter().all(|&q| in_pcb(q, 6.0))) || explicit(&|s| *s == Sel::Zone(i)) {
@@ -433,9 +442,14 @@ impl App {
             }
         }
 
+        // The block's groups stay separate from the project's.
+        let first_group = self.project.next_group_id();
         let mut items: Vec<Sel> = vec![];
         for c in &b.components {
             let mut c = c.clone();
+            if c.group_id != 0 {
+                c.group_id += first_group;
+            }
             self.project.next_id = self.project.next_id.max(self.project.components.iter().map(|c| c.id).max().unwrap_or(0)) + 1;
             c.id = self.project.next_id;
             if !c.kind.is_power() {
@@ -469,11 +483,19 @@ impl App {
         }
         for t in &b.texts {
             items.push(Sel::Text(self.project.texts.len()));
-            self.project.texts.push(BoardText { pos: mv(t.pos), ..t.clone() });
+            let group_id = if t.group_id != 0 { t.group_id + first_group } else { 0 };
+            self.project.texts.push(BoardText { pos: mv(t.pos), group_id, ..t.clone() });
+        }
+        for h in &b.holes {
+            items.push(Sel::Hole(self.project.holes.len()));
+            self.project.holes.push(Hole { pos: mv(h.pos), ..h.clone() });
         }
         for n in &b.notes {
             let mut n = n.clone();
             n.shift(so);
+            if n.group_id != 0 {
+                n.group_id += first_group;
+            }
             items.push(Sel::Note(self.project.notes.len()));
             self.project.notes.push(n);
         }

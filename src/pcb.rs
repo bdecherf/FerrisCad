@@ -48,6 +48,11 @@ pub fn route45(from: (f32, f32), to: (f32, f32)) -> Vec<(f32, f32)> {
     vec![mid, to]
 }
 
+/// A closed circle as a polyline.
+fn ring(c: Pos2, r: f32) -> Vec<Pos2> {
+    (0..=48).map(|k| c + Vec2::angled(k as f32 / 48.0 * std::f32::consts::TAU) * r).collect()
+}
+
 fn active_layer(app: &App) -> Layer {
     app.route_layer
 }
@@ -77,7 +82,7 @@ fn is_convex(poly: &[(f32, f32)]) -> bool {
 
 /// Fill any polygon (concave, or with holes joined by cut lines as KiCad saves zones) with
 /// thin horizontal strips, using the even-odd rule.
-fn scan_fill(poly: &[(f32, f32)], out: &mut Vec<[(f32, f32); 3]>) {
+pub(crate) fn scan_fill(poly: &[(f32, f32)], out: &mut Vec<[(f32, f32); 3]>) {
     let (y0, y1) = poly.iter().fold((f32::MAX, f32::MIN), |m, p| (m.0.min(p.1), m.1.max(p.1)));
     let step = 0.05f32;
     let n = poly.len();
@@ -169,6 +174,11 @@ impl App {
         for (i, v) in self.project.vias.iter().enumerate() {
             if ((w.0 - v.pos.0).powi(2) + (w.1 - v.pos.1).powi(2)).sqrt() <= v.size / 2.0 + tol {
                 return Sel::Via(i);
+            }
+        }
+        for (i, h) in self.project.holes.iter().enumerate() {
+            if (w.0 - h.pos.0).hypot(w.1 - h.pos.1) <= h.drill / 2.0 + tol {
+                return Sel::Hole(i);
             }
         }
         for (i, t) in self.project.tracks.iter().enumerate().rev() {
@@ -355,7 +365,7 @@ impl App {
             self.project.tracks.push(Track { a: w[0], b: w[1], width: self.track_width, layer: r.layers[i] });
         }
         for v in r.vias {
-            self.project.vias.push(Via { pos: v, size: 0.8 });
+            self.project.vias.push(self.project.board.new_via(v));
         }
         self.status = "Track added.".into();
     }
@@ -373,6 +383,11 @@ impl App {
             return format!("{} pad {} ({}) · net {}", c.reference, pd.pad, pd.name, net);
         }
         match self.pcb_hit(w, tol) {
+            Sel::Hole(i) => {
+                let h = &self.project.holes[i];
+                let screw = h.screw().map(|s| format!(" {}", s)).unwrap_or_default();
+                format!("Mounting hole{} · {} mm · {} mm kept clear", screw, h.drill, h.head)
+            }
             Sel::Track(i) => {
                 let t = &self.project.tracks[i];
                 let net = self.conn.track_net(i).map(|n| self.nl.nets[n].name.clone()).unwrap_or_else(|| "(none)".into());
@@ -380,7 +395,8 @@ impl App {
             }
             Sel::Via(i) => {
                 let net = self.conn.via_net(i).map(|n| self.nl.nets[n].name.clone()).unwrap_or_else(|| "(none)".into());
-                format!("Via · net {}", net)
+                let fill = if self.project.vias[i].filled { " · filled & capped" } else { "" };
+                format!("Via · net {}{}", net, fill)
             }
             Sel::Comp(id) => {
                 let c = &self.project.components[self.project.find(id).unwrap()];
@@ -455,7 +471,7 @@ impl App {
                         } else {
                             self.group.clear();
                             self.sel = hit;
-                            if matches!(hit, Sel::Track(_) | Sel::Via(_) | Sel::Text(_)) {
+                            if matches!(hit, Sel::Track(_) | Sel::Via(_) | Sel::Text(_) | Sel::Hole(_)) {
                                 self.start_pcb_group_drag(snap_p(w));
                             }
                         }
@@ -512,7 +528,18 @@ impl App {
                         }
                     }
                 }
-                if resp.clicked() {
+                if resp.double_clicked() {
+                    if let Some(w) = mouse_w {
+                        let hit = self.pcb_hit(w, tol);
+                        if matches!(hit, Sel::Comp(_) | Sel::Text(_)) {
+                            // Only this item, even in a group, so that it can be edited.
+                            self.sel = hit;
+                            self.group.clear();
+                            self.focus_value = matches!(hit, Sel::Comp(_));
+                        }
+                    }
+                }
+                if resp.clicked() && !resp.double_clicked() {
                     if let Some(w) = mouse_w {
                         let hit = self.pcb_hit(w, tol);
                         if additive {
@@ -542,7 +569,15 @@ impl App {
                 if resp.clicked() {
                     if let Some(w) = mouse_w {
                         self.checkpoint();
-                        self.project.vias.push(Via { pos: snap_p(w), size: 0.8 });
+                        self.project.vias.push(self.project.board.new_via(snap_p(w)));
+                    }
+                }
+            }
+            PcbTool::Hole => {
+                if resp.clicked() {
+                    if let Some(w) = mouse_w {
+                        self.checkpoint();
+                        self.project.holes.push(self.project.board.new_hole(snap_p(w)));
                     }
                 }
             }
@@ -569,7 +604,7 @@ impl App {
                             self.status = "Type the text first (left panel).".into();
                         } else {
                             self.checkpoint();
-                            self.project.texts.push(BoardText { text, pos: snap_p(w), size: self.text_size, rot: 0, layer: self.text_layer });
+                            self.project.texts.push(BoardText { text, pos: snap_p(w), size: self.text_size, rot: 0, layer: self.text_layer, group_id: 0 });
                             self.sel = Sel::Text(self.project.texts.len() - 1);
                             self.group.clear();
                             self.status = format!("Text placed on {}. Drag it to move it, R to rotate.", self.text_layer.name());
@@ -743,6 +778,25 @@ impl App {
                 let r = rot_f(q, c.pcb_rot);
                 view.s(min, (c.pcb_pos.0 + r.0, c.pcb_pos.1 + r.1))
             };
+            // Copper drawn by the footprint itself.
+            for (pts, back) in c.board_copper() {
+                let layer = if back { Layer::Back } else { Layer::Front };
+                if self.hidden_layers.contains(&layer) && layer != active_layer(self) {
+                    continue;
+                }
+                let col = if layer == active_layer(self) { layer_color(layer) } else { layer_color(layer).gamma_multiply(0.55) };
+                let mut tris = vec![];
+                scan_fill(&pts, &mut tris);
+                let mut mesh = egui::epaint::Mesh::default();
+                for t in tris {
+                    let i = mesh.vertices.len() as u32;
+                    for q in t {
+                        mesh.colored_vertex(view.s(min, q), col);
+                    }
+                    mesh.add_triangle(i, i + 1, i + 2);
+                }
+                painter.add(Shape::mesh(mesh));
+            }
             if let Some(cu) = c.custom.as_ref().filter(|cu| !cu.pads.is_empty()) {
                 for (a, b) in &cu.silk {
                     painter.line_segment([xf(*a), xf(*b)], Stroke::new(sw, silk));
@@ -750,7 +804,7 @@ impl App {
                 for &(x, y, r) in &cu.silk_circles {
                     painter.circle_stroke(xf((x, y)), r * z, Stroke::new(sw, silk));
                 }
-                if cu.silk.is_empty() && cu.silk_circles.is_empty() {
+                if cu.silk.is_empty() && cu.silk_circles.is_empty() && cu.copper.is_empty() {
                     let (x0, y0, x1, y1) = inf.fp_body;
                     let pts: Vec<Pos2> = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)].iter().map(|&q| xf(q)).collect();
                     painter.add(Shape::closed_line(pts, Stroke::new(sw, silk)));
@@ -775,11 +829,12 @@ impl App {
                     Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 120)),
                 );
             }
-            // pin 1 marker
-            if let Some(p1) = inf.pins.iter().find(|p| p.pad == "1") {
-                let q = c.pad_pos(p1);
-                let s = c.pad_size(p1);
-                painter.circle_filled(view.s(min, (q.0 - s.0 / 2.0 - 0.4, q.1 - s.1 / 2.0 - 0.4)), (0.18 * z).max(1.0), silk);
+        }
+        // pin 1 markers, where the Gerber export prints them
+        for (_, back, spot) in crate::jlc::pin1_markers(&self.project) {
+            if let Some(q) = spot {
+                let col = if back { SILK.gamma_multiply(0.55) } else { SILK };
+                painter.circle_filled(view.s(min, q), (crate::jlc::PIN1_R * z).max(1.0), col);
             }
         }
         for pad in &self.conn.pads {
@@ -821,7 +876,17 @@ impl App {
                 Color32::from_rgb(190, 190, 196)
             };
             painter.circle_filled(p, v.size / 2.0 * z, col);
-            painter.circle_filled(p, v.size * 0.2 * z, Color32::from_rgb(30, 30, 30));
+            // A filled via shows its copper cap instead of an open hole.
+            let hole = if v.filled { Color32::from_rgb(138, 130, 112) } else { Color32::from_rgb(30, 30, 30) };
+            painter.circle_filled(p, v.drill_mm() / 2.0 * z, hole);
+        }
+        // mounting holes: the drill, and the ring kept clear for the screw head
+        for (i, h) in self.project.holes.iter().enumerate() {
+            let p = view.s(min, h.pos);
+            let col = if self.is_sel(Sel::Hole(i)) { SELECT } else { EDGE };
+            painter.circle_filled(p, h.drill / 2.0 * z, BG);
+            painter.circle_stroke(p, h.drill / 2.0 * z, Stroke::new(1.5_f32, col));
+            painter.add(Shape::dashed_line(&ring(p, h.head / 2.0 * z), Stroke::new(1.0_f32, col.gamma_multiply(0.6)), 4.0, 3.0));
         }
         // board texts (silkscreen and copper)
         for (i, t) in self.project.texts.iter().enumerate() {
@@ -884,12 +949,12 @@ impl App {
                 prev = q;
             }
             for v in &r.vias {
-                painter.circle_filled(view.s(min, *v), 0.4 * z, Color32::from_rgb(190, 190, 196));
+                painter.circle_filled(view.s(min, *v), self.project.board.via_size / 2.0 * z, Color32::from_rgb(190, 190, 196));
             }
         }
         if self.pcb_tool == PcbTool::Text && !self.text_input.trim().is_empty() {
             if let Some(w) = mouse_w {
-                let ghost = BoardText { text: self.text_input.clone(), pos: snap_p(w), size: self.text_size, rot: 0, layer: self.text_layer };
+                let ghost = BoardText { text: self.text_input.clone(), pos: snap_p(w), size: self.text_size, rot: 0, layer: self.text_layer, group_id: 0 };
                 let wd = (crate::font::stroke_width(ghost.size) * z).max(1.0);
                 for stroke in crate::font::board_strokes(&ghost) {
                     let pts: Vec<Pos2> = stroke.iter().map(|&q2| view.s(min, q2)).collect();
@@ -899,8 +964,19 @@ impl App {
         }
         if self.pcb_tool == PcbTool::Via {
             if let Some(w) = mouse_w {
-                painter.circle_stroke(view.s(min, snap_p(w)), 0.4 * z, Stroke::new(1.0_f32, Color32::from_rgb(190, 190, 196)));
+                painter.circle_stroke(view.s(min, snap_p(w)), self.project.board.via_size / 2.0 * z, Stroke::new(1.0_f32, Color32::from_rgb(190, 190, 196)));
             }
+        }
+        if self.pcb_tool == PcbTool::Hole {
+            if let Some(w) = mouse_w {
+                let p = view.s(min, snap_p(w));
+                let col = EDGE.gamma_multiply(0.7);
+                painter.circle_stroke(p, self.project.board.hole_drill / 2.0 * z, Stroke::new(1.0_f32, col));
+                painter.add(Shape::dashed_line(&ring(p, self.project.board.hole_head / 2.0 * z), Stroke::new(1.0_f32, col), 4.0, 3.0));
+            }
+        }
+        for b in self.selected_group_boxes(true) {
+            crate::sch::draw_group_box(&painter, view.s(min, (b.0, b.1)), view.s(min, (b.2, b.3)));
         }
         if let Some(Drag::Band { start, cur, .. }) = &self.drag {
             crate::sch::draw_band(&painter, view.s(min, *start), view.s(min, *cur));

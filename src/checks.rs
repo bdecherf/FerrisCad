@@ -473,7 +473,77 @@ impl PcbConn {
     }
 }
 
+/// Mounting holes: inside the board, apart from each other, and nothing under the screw.
+fn hole_checks(p: &Project, pads: &[PadItem], boxes: &[(usize, (f32, f32, f32, f32))], clear: f32, out: &mut Vec<Issue>) {
+    let b = &p.board;
+    for (i, h) in p.holes.iter().enumerate() {
+        let (r, keep) = (h.drill / 2.0, h.head.max(h.drill) / 2.0);
+        let name = format!("Mounting hole at {:.2}, {:.2} mm", h.pos.0, h.pos.1);
+        let mut add = |severity: Severity, text: String| out.push(Issue::new(severity, "DRC", format!("{}: {}", name, text)).at_pcb(h.pos));
+        if h.pos.0 - r < b.x0 || h.pos.1 - r < b.y0 || h.pos.0 + r > b.x1 || h.pos.1 + r > b.y1 {
+            add(Severity::Error, "it breaks the board outline.".into());
+        }
+        if p.holes.iter().skip(i + 1).any(|o| (o.pos.0 - h.pos.0).hypot(o.pos.1 - h.pos.1) < r + o.drill / 2.0) {
+            add(Severity::Error, "it overlaps another hole.".into());
+        }
+        // Distance from the centre to the nearest copper: tracks, vias and pads.
+        let tracks = p.tracks.iter().map(|t| (dist_pt_seg(h.pos, t.a, t.b) - t.width / 2.0, "a track".to_string()));
+        let vias = p.vias.iter().map(|v| ((v.pos.0 - h.pos.0).hypot(v.pos.1 - h.pos.1) - v.size / 2.0, "a via".to_string()));
+        let pad_gaps = pads.iter().map(|pd| (pd.seg_dist(h.pos, h.pos), format!("a pad of {}", p.components[pd.ci].reference)));
+        if let Some((d, what)) = tracks.chain(vias).chain(pad_gaps).min_by(|a, b| a.0.total_cmp(&b.0)) {
+            if d < r + clear {
+                add(Severity::Error, format!("{} is cut by the hole or too close to it ({:.2} mm gap).", what, (d - r).max(0.0)));
+            } else if d < keep - 1e-4 {
+                add(Severity::Warning, format!("{} is under the screw head.", what));
+            }
+        }
+        for (ci, bb) in boxes {
+            let (dx, dy) = ((bb.0 - h.pos.0).max(h.pos.0 - bb.2).max(0.0), (bb.1 - h.pos.1).max(h.pos.1 - bb.3).max(0.0));
+            if dx.hypot(dy) < keep - 1e-4 {
+                let c = &p.components[*ci];
+                out.push(
+                    Issue::new(Severity::Warning, "DRC", format!("{}: {} is in the way of the screw.", name, c.reference))
+                        .comp(c.id)
+                        .at_pcb(h.pos),
+                );
+            }
+        }
+    }
+}
+
+/// Open holes in solder pads, and filled vias too wide to be filled.
+fn via_fill_checks(p: &Project, pads: &[PadItem], out: &mut Vec<Issue>) {
+    for v in &p.vias {
+        let at = format!("{:.2}, {:.2} mm", v.pos.0, v.pos.1);
+        if v.filled {
+            if v.drill_mm() > VIA_MAX_FILL_DRILL + 1e-4 {
+                let text = format!("Filled via at {}: its {:.2} mm hole is too wide to fill (at most {} mm).", at, v.drill_mm(), VIA_MAX_FILL_DRILL);
+                out.push(Issue::new(Severity::Warning, "DRC", text).at_pcb(v.pos));
+            }
+        } else if let Some(pad) = pads.iter().find(|pd| !pd.tht && pd.seg_dist(v.pos, v.pos) < v.drill_mm() / 2.0 - 1e-4) {
+            let c = &p.components[pad.ci];
+            let text = format!("Via at {} is in a solder pad of {}: solder drains into the open hole. Make it filled & capped, or move it off the pad.", at, c.reference);
+            out.push(Issue::new(Severity::Warning, "DRC", text).comp(c.id).at_pcb(v.pos));
+        }
+    }
+}
+
 /// Copper connectivity + design rules check on the board.
+/// Whether any pad or copper shape of a footprint reaches into a rectangle.
+fn copper_in_rect(c: &Component, r: (f32, f32, f32, f32)) -> bool {
+    let meets = |a: (f32, f32, f32, f32)| a.0 < r.2 && r.0 < a.2 && a.1 < r.3 && r.1 < a.3;
+    let pad = c.info().pins.iter().filter(|p| !p.pad.is_empty()).any(|p| {
+        let (q, s) = (c.pad_pos(p), c.pad_size(p));
+        meets((q.0 - s.0 / 2.0, q.1 - s.1 / 2.0, q.0 + s.0 / 2.0, q.1 + s.1 / 2.0))
+    });
+    let k = [(r.0, r.1), (r.2, r.1), (r.2, r.3), (r.0, r.3)];
+    pad || c.board_copper().any(|(pts, _)| {
+        pts.iter().any(|q| q.0 > r.0 && q.0 < r.2 && q.1 > r.1 && q.1 < r.3)
+            || k.iter().any(|&q| crate::model::point_in_poly(q, &pts))
+            || (0..pts.len()).any(|i| (0..4).any(|e| seg_seg_dist(pts[i], pts[(i + 1) % pts.len()], k[e], k[(e + 1) % 4]) < 1e-4))
+    })
+}
+
 pub fn drc(p: &Project, nl: &Netlist) -> (Vec<Issue>, PcbConn) {
     let mut out = Vec::new();
     let pads = pad_items(p, nl);
@@ -773,8 +843,12 @@ pub fn drc(p: &Project, nl: &Netlist) -> (Vec<Issue>, PcbConn) {
     for (x, (i, a)) in boxes.iter().enumerate() {
         for (j, bb) in boxes.iter().skip(x + 1) {
             let m = 0.05;
-            if a.0 + m < bb.2 && bb.0 + m < a.2 && a.1 + m < bb.3 && bb.1 + m < a.3 {
-                let (ci, cj) = (&p.components[*i], &p.components[*j]);
+            let (ci, cj) = (&p.components[*i], &p.components[*j]);
+            // The box around a printed shape is mostly empty: compare the shape itself.
+            let clear_of = |c: &Component, r: &(f32, f32, f32, f32)| {
+                !c.fp_copper().is_empty() && !copper_in_rect(c, (r.0 + m, r.1 + m, r.2 - m, r.3 - m))
+            };
+            if a.0 + m < bb.2 && bb.0 + m < a.2 && a.1 + m < bb.3 && bb.1 + m < a.3 && !clear_of(ci, bb) && !clear_of(cj, a) {
                 out.push(
                     Issue::new(Severity::Warning, "DRC", format!("{} and {} overlap on the board.", ci.reference, cj.reference))
                         .comp(ci.id)
@@ -784,6 +858,8 @@ pub fn drc(p: &Project, nl: &Netlist) -> (Vec<Issue>, PcbConn) {
             }
         }
     }
+    hole_checks(p, &pads, &boxes, clear, &mut out);
+    via_fill_checks(p, &pads, &mut out);
     let mut orphan = 0;
     for t in &p.tracks {
         if !p.board.has(t.layer) {

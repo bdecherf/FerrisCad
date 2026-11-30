@@ -149,7 +149,7 @@ impl App {
 
     /// A new note with the current style.
     fn styled_note(&self, kind: NoteKind, a: (i32, i32), b: (i32, i32)) -> Note {
-        let mut n = Note { kind, a, b, text: String::new(), ..self.note_style.clone() };
+        let mut n = Note { kind, a, b, text: String::new(), group_id: 0, ..self.note_style.clone() };
         n.normalize();
         n
     }
@@ -240,6 +240,7 @@ impl App {
     pub fn duplicate_note(&mut self, i: usize) {
         let Some(mut n) = self.project.notes.get(i).cloned() else { return };
         n.shift((2 * GRID, 2 * GRID));
+        n.group_id = 0;
         self.add_note(n);
         self.set_selection(vec![Sel::Note(self.project.notes.len() - 1)]);
     }

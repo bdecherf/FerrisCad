@@ -401,6 +401,23 @@ pub struct Component {
     /// A footprint chosen for this part, replacing the one it came with.
     #[serde(default)]
     pub fp_over: Option<Box<FpOver>>,
+    /// A SPICE model chosen for this part (KiCad's `Sim.*` fields).
+    #[serde(default)]
+    pub sim: Option<Box<SimModel>>,
+    /// Parts sharing a non-zero group move together.
+    #[serde(default)]
+    pub group_id: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SimModel {
+    /// Model file (`Sim.Library`).
+    pub library: String,
+    /// `.model` or `.subckt` name (`Sim.Name`).
+    pub name: String,
+    /// "symbol_pin=model_pin …" (`Sim.Pins`); empty = the usual order.
+    #[serde(default)]
+    pub pins: String,
 }
 
 /// A footprint picked by hand (from the KiCad libraries or a `.kicad_mod` file). Pads are
@@ -411,6 +428,8 @@ pub struct FpOver {
     pub pads: Vec<CPad>,
     pub silk: Vec<((f32, f32), (f32, f32))>,
     pub silk_circles: Vec<(f32, f32, f32)>,
+    #[serde(default)]
+    pub copper: Vec<CPoly>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -434,6 +453,13 @@ pub struct CPad {
     pub back: bool,
 }
 
+/// A filled copper shape drawn in a footprint (a printed antenna, say), in footprint mm.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CPoly {
+    pub pts: Vec<(f32, f32)>,
+    pub back: bool,
+}
+
 /// Geometry of an imported part (schematic units for the symbol, mm for the footprint),
 /// relative to the part's position.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -451,6 +477,8 @@ pub struct Custom {
     pub pads: Vec<CPad>,
     pub silk: Vec<((f32, f32), (f32, f32))>,
     pub silk_circles: Vec<(f32, f32, f32)>,
+    #[serde(default)]
+    pub copper: Vec<CPoly>,
 }
 
 pub fn switch_closed(value: &str) -> bool {
@@ -481,8 +509,8 @@ pub fn reg_voltage(value: &str) -> Option<f64> {
     parse_si(tail).filter(|v| *v > 0.0 && *v < 60.0)
 }
 
-/// Bounding box of pads and silkscreen, in mm.
-fn fp_bounds(pads: &[CPad], silk: &[((f32, f32), (f32, f32))], circles: &[(f32, f32, f32)]) -> (f32, f32, f32, f32) {
+/// Bounding box of pads, silkscreen and copper shapes, in mm.
+fn fp_bounds(pads: &[CPad], silk: &[((f32, f32), (f32, f32))], circles: &[(f32, f32, f32)], copper: &[CPoly]) -> (f32, f32, f32, f32) {
     let mut b = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     let mut add = |q: (f32, f32)| {
         b = (b.0.min(q.0), b.1.min(q.1), b.2.max(q.0), b.3.max(q.1));
@@ -499,6 +527,7 @@ fn fp_bounds(pads: &[CPad], silk: &[((f32, f32), (f32, f32))], circles: &[(f32, 
         add((x - r, y - r));
         add((x + r, y + r));
     }
+    copper.iter().flat_map(|c| &c.pts).for_each(|&q| add(q));
     b
 }
 
@@ -510,6 +539,25 @@ impl Component {
             return Some((&o.pads, &o.silk, &o.silk_circles));
         }
         self.custom.as_ref().filter(|cu| !cu.pads.is_empty()).map(|cu| (&cu.pads[..], &cu.silk[..], &cu.silk_circles[..]))
+    }
+
+    /// Copper shapes of the footprint in use.
+    pub fn fp_copper(&self) -> &[CPoly] {
+        if let Some(o) = self.fp_over.as_ref().filter(|o| !o.pads.is_empty()) {
+            return &o.copper;
+        }
+        self.custom.as_ref().filter(|cu| !cu.pads.is_empty()).map_or(&[], |cu| &cu.copper)
+    }
+
+    /// Copper shapes in board coordinates, with a flag for "on the back".
+    pub fn board_copper(&self) -> impl Iterator<Item = (Vec<(f32, f32)>, bool)> + '_ {
+        self.fp_copper().iter().map(|poly| {
+            let pts = poly.pts.iter().map(|&q| {
+                let r = rot_f(q, self.pcb_rot);
+                (self.pcb_pos.0 + r.0, self.pcb_pos.1 + r.1)
+            });
+            (pts.collect(), poly.back)
+        })
     }
 
     pub fn info(&self) -> KindInfo {
@@ -547,7 +595,7 @@ impl Component {
             pd.back = pad.back;
         }
         k.footprint = o.name.clone();
-        k.fp_body = fp_bounds(&o.pads, &o.silk, &o.silk_circles);
+        k.fp_body = fp_bounds(&o.pads, &o.silk, &o.silk_circles, &o.copper);
         k.fp_round = false;
         k
     }
@@ -612,7 +660,7 @@ impl Component {
         let (fp_body, fp_round) = if cu.pads.is_empty() {
             (base.fp_body, base.fp_round)
         } else {
-            (fp_bounds(&cu.pads, &cu.silk, &cu.silk_circles), false)
+            (fp_bounds(&cu.pads, &cu.silk, &cu.silk_circles, &cu.copper), false)
         };
         KindInfo {
             label: base.label,
@@ -796,11 +844,14 @@ pub struct Note {
     pub dashed: bool,
     #[serde(default)]
     pub filled: bool,
+    /// Items sharing a non-zero group move together.
+    #[serde(default)]
+    pub group_id: u32,
 }
 
 impl Default for Note {
     fn default() -> Self {
-        Note { kind: NoteKind::Line, a: (0, 0), b: (0, 0), text: String::new(), size: 14, color: NoteColor::Blue, dashed: false, filled: true }
+        Note { kind: NoteKind::Line, a: (0, 0), b: (0, 0), text: String::new(), size: 14, color: NoteColor::Blue, dashed: false, filled: true, group_id: 0 }
     }
 }
 
@@ -918,8 +969,57 @@ pub struct Track {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Via {
     pub pos: (f32, f32),
+    /// Outer (copper) diameter, mm.
     pub size: f32,
+    /// Hole diameter, mm; 0 = chosen from the size (projects saved by earlier versions).
+    #[serde(default)]
+    pub drill: f32,
+    /// Hole filled with resin and capped with plated copper (IPC-4761 type VII),
+    /// so it can sit in a solder pad.
+    #[serde(default)]
+    pub filled: bool,
 }
+
+/// Largest hole (mm) that can be filled (JLCPCB's limit).
+pub const VIA_MAX_FILL_DRILL: f32 = 0.5;
+/// KiCad group that lists the filled vias: KiCad 9 and older have no setting for it.
+pub const KICAD_FILLED_GROUP: &str = "FerrisCad filled vias";
+
+impl Via {
+    pub fn drill_mm(&self) -> f32 {
+        if self.drill > 0.0 {
+            self.drill
+        } else {
+            (self.size * 0.5).max(0.3)
+        }
+    }
+}
+
+/// A non-plated mounting hole, to screw the board in place.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Hole {
+    pub pos: (f32, f32),
+    /// Hole diameter, mm.
+    pub drill: f32,
+    /// Diameter kept free for the screw head or washer, mm.
+    pub head: f32,
+}
+
+/// Usual screws: name, hole (normal clearance fit) and keep-clear diameter, mm.
+pub const HOLE_PRESETS: [(&str, f32, f32); 4] = [("M2", 2.2, 4.4), ("M2.5", 2.7, 5.4), ("M3", 3.2, 6.4), ("M4", 4.3, 8.6)];
+
+impl Hole {
+    /// "M3" for a preset size, otherwise nothing.
+    pub fn screw(&self) -> Option<&'static str> {
+        HOLE_PRESETS.iter().find(|p| (p.1 - self.drill).abs() < 1e-3).map(|p| p.0)
+    }
+}
+
+/// Limits for via sizes typed by hand (mm).
+pub const VIA_MIN_SIZE: f32 = 0.2;
+pub const VIA_MIN_DRILL: f32 = 0.1;
+/// The hole must be this much smaller than the via, so that some copper ring remains.
+pub const VIA_MIN_RING: f32 = 0.1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Board {
@@ -933,6 +1033,35 @@ pub struct Board {
     /// Number of copper layers (2, 4, 6...).
     #[serde(default = "default_layers")]
     pub layers: u8,
+    /// Diameter and hole (mm) of new vias.
+    #[serde(default = "default_via_size")]
+    pub via_size: f32,
+    #[serde(default = "default_via_drill")]
+    pub via_drill: f32,
+    /// Whether new vias are filled and capped.
+    #[serde(default)]
+    pub via_filled: bool,
+    /// Hole and keep-clear diameter (mm) of new mounting holes.
+    #[serde(default = "default_hole_drill")]
+    pub hole_drill: f32,
+    #[serde(default = "default_hole_head")]
+    pub hole_head: f32,
+}
+
+fn default_hole_drill() -> f32 {
+    3.2
+}
+
+fn default_hole_head() -> f32 {
+    6.4
+}
+
+fn default_via_size() -> f32 {
+    0.8
+}
+
+fn default_via_drill() -> f32 {
+    0.4
 }
 
 fn default_layers() -> u8 {
@@ -940,6 +1069,14 @@ fn default_layers() -> u8 {
 }
 
 impl Board {
+    /// A new via of the project's current size.
+    pub fn new_via(&self, pos: (f32, f32)) -> Via {
+        Via { pos, size: self.via_size, drill: self.via_drill, filled: self.via_filled }
+    }
+    /// A new mounting hole of the project's current size.
+    pub fn new_hole(&self, pos: (f32, f32)) -> Hole {
+        Hole { pos, drill: self.hole_drill, head: self.hole_head }
+    }
     pub fn copper(&self) -> Vec<Layer> {
         copper_layers(self.layers)
     }
@@ -957,7 +1094,7 @@ fn default_clearance() -> f32 {
 
 impl Default for Board {
     fn default() -> Self {
-        Board { x0: 0.0, y0: 0.0, x1: 60.0, y1: 40.0, clearance: 0.2, layers: 2 }
+        Board { x0: 0.0, y0: 0.0, x1: 60.0, y1: 40.0, clearance: 0.2, layers: 2, via_size: default_via_size(), via_drill: default_via_drill(), via_filled: false, hole_drill: default_hole_drill(), hole_head: default_hole_head() }
     }
 }
 
@@ -999,6 +1136,9 @@ pub struct BoardText {
     #[serde(default)]
     pub rot: u8,
     pub layer: TextLayer,
+    /// Items sharing a non-zero group move together.
+    #[serde(default)]
+    pub group_id: u32,
 }
 
 /// A filled copper area (from an imported board). `layer` None = an inner layer.
@@ -1077,11 +1217,32 @@ pub struct Project {
     /// Annotations on the schematic.
     #[serde(default)]
     pub notes: Vec<Note>,
+    /// Mounting holes in the board.
+    #[serde(default)]
+    pub holes: Vec<Hole>,
 }
 
 impl Project {
     pub fn find(&self, id: u32) -> Option<usize> {
         self.components.iter().position(|c| c.id == id)
+    }
+    /// Give a new id to every part that shares one with an earlier part (a file edited by a
+    /// script can do that): selection, moving and groups all find parts by id. Returns the
+    /// references of the parts that were renumbered.
+    pub fn repair_ids(&mut self) -> Vec<String> {
+        let mut last = self.components.iter().map(|c| c.id).max().unwrap_or(0).max(self.next_id);
+        let mut seen = std::collections::HashSet::new();
+        let mut fixed = vec![];
+        for c in &mut self.components {
+            if !seen.insert(c.id) {
+                last += 1;
+                c.id = last;
+                fixed.push(c.reference.clone());
+            }
+        }
+        // Also covers a `next_id` left behind the parts, which would hand out a used id.
+        self.next_id = last;
+        fixed
     }
     pub fn find_ref(&self, r: &str) -> Option<usize> {
         self.components.iter().position(|c| c.reference.eq_ignore_ascii_case(r) && !c.kind.is_power())
@@ -1124,6 +1285,8 @@ impl Project {
             custom: None,
             lcsc: String::new(),
             fp_over: None,
+            sim: None,
+            group_id: 0,
         });
         id
     }
@@ -1136,17 +1299,39 @@ impl Project {
         let mut x = bx0 + 3.0;
         let mut y = by0 + 3.0;
         let mut row_h: f32 = 0.0;
+        let mut placed: std::collections::HashSet<usize> = Default::default();
         for i in order {
-            let c = &mut self.components[i];
-            c.pcb_pos = (0.0, 0.0);
-            let b = c.pcb_bbox();
+            if placed.contains(&i) {
+                continue;
+            }
+            // A group is arranged as one block, keeping its own layout.
+            let g = self.components[i].group_id;
+            let unit: Vec<usize> = (0..self.components.len())
+                .filter(|&j| j == i || (g != 0 && self.components[j].group_id == g && self.components[j].has_fp()))
+                .collect();
+            // The group's board texts (a legend, say) travel with it.
+            let texts: Vec<usize> = (0..self.texts.len()).filter(|&t| g != 0 && self.texts[t].group_id == g).collect();
+            let boxes = unit.iter().map(|&j| self.components[j].pcb_bbox()).chain(texts.iter().map(|&t| crate::font::bbox(&self.texts[t])));
+            let b = boxes.fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |m, b| {
+                (m.0.min(b.0), m.1.min(b.1), m.2.max(b.2), m.3.max(b.3))
+            });
             let (w, h) = (b.2 - b.0, b.3 - b.1);
             if x + w > bx1 - 3.0 && x > bx0 + 3.0 {
                 x = bx0 + 3.0;
                 y += row_h + 3.0;
                 row_h = 0.0;
             }
-            c.pcb_pos = (snap_f(x - b.0, 0.25), snap_f(y - b.1, 0.25));
+            let a = self.components[i].pcb_pos;
+            let to = (snap_f(x - (b.0 - a.0), 0.25), snap_f(y - (b.1 - a.1), 0.25));
+            for j in unit {
+                let p = &mut self.components[j].pcb_pos;
+                *p = (p.0 + to.0 - a.0, p.1 + to.1 - a.1);
+                placed.insert(j);
+            }
+            for t in texts {
+                let p = &mut self.texts[t].pos;
+                *p = (p.0 + to.0 - a.0, p.1 + to.1 - a.1);
+            }
             x += w + 3.0;
             row_h = row_h.max(h);
         }

@@ -413,6 +413,14 @@ pub fn circuit_report(p: &Project, nl: &Netlist, issues: &[Issue], sim: &SimResu
         p.vias.len(),
         pc.unrouted
     ));
+    let filled = p.vias.iter().filter(|v| v.filled).count();
+    if filled > 0 {
+        s.push_str(&format!("FILLED & CAPPED VIAS: {}.\n", filled));
+    }
+    if !p.holes.is_empty() {
+        let list: Vec<String> = p.holes.iter().map(|h| format!("{:.1} mm at {:.1},{:.1}", h.drill, h.pos.0, h.pos.1)).collect();
+        s.push_str(&format!("MOUNTING HOLES (non-plated): {}.\n", list.join("; ")));
+    }
     s
 }
 

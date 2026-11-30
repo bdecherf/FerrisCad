@@ -541,6 +541,7 @@ pub fn fetch_part(lib: &str, name: &str) -> Result<Part, String> {
                 cu.pads = pads;
                 cu.silk = silk;
                 cu.silk_circles = circles;
+                cu.copper = kicad::footprint_copper(&fp, 0.0);
             }
             Err(e) => notes.push(format!("Footprint {} couldn't be downloaded ({}).", cu.footprint, e)),
         }
@@ -591,7 +592,7 @@ fn fp_from_text(name: &str, text: &str) -> Result<FpOver, String> {
     if pads.is_empty() {
         return Err("this footprint has no pads".into());
     }
-    Ok(FpOver { name: name.to_string(), pads, silk, silk_circles })
+    Ok(FpOver { name: name.to_string(), pads, silk, silk_circles, copper: kicad::footprint_copper(&fp, 0.0) })
 }
 
 /// A footprint from `Library:Name` (KiCad libraries, cached) or from the path of a `.kicad_mod` file.

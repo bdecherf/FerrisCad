@@ -531,6 +531,9 @@ impl App {
                         } else if !self.group.is_empty() && self.is_sel(hit0) {
                             // Move the whole selection.
                             self.start_sch_group_drag(start);
+                        } else if !additive && end_grab.is_none() && self.project.is_grouped(hit0) {
+                            self.set_selection(vec![hit0]);
+                            self.start_sch_group_drag(start);
                         } else if additive || (hit0 == Sel::None && end_grab.is_none()) {
                             // Selection box.
                             self.drag = Some(Drag::Band { start: w, cur: w, add: additive });
@@ -692,12 +695,14 @@ impl App {
                     if let Some(w) = mouse_w {
                         let hit = self.sch_hit(w, tol);
                         if matches!(hit, Sel::Comp(_) | Sel::Note(_)) {
-                            self.set_selection(vec![hit]);
+                            // Only this part, even in a group, so that it can be edited.
+                            self.sel = hit;
+                            self.group.clear();
                             self.focus_value = true;
                         }
                     }
                 }
-                if resp.clicked() {
+                if resp.clicked() && !resp.double_clicked() {
                     if let Some(w) = mouse_w {
                         let hit = self.sch_hit(w, tol);
                         if additive {
@@ -961,6 +966,9 @@ impl App {
                 _ => {}
             }
         }
+        for b in self.selected_group_boxes(false) {
+            draw_group_box(&painter, view.s(min, (b.0, b.1)), view.s(min, (b.2, b.3)));
+        }
         if let Some(Drag::Band { start, cur, .. }) = &self.drag {
             draw_band(&painter, view.s(min, *start), view.s(min, *cur));
         }
@@ -973,6 +981,13 @@ impl App {
             Color32::from_rgb(120, 124, 140),
         );
     }
+}
+
+/// Dashed frame around a selected group.
+pub fn draw_group_box(painter: &egui::Painter, a: Pos2, b: Pos2) {
+    let r = Rect::from_two_pos(a, b).expand(6.0);
+    let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+    painter.extend(Shape::dashed_line(&pts, Stroke::new(1.0_f32, Color32::from_rgb(150, 90, 200)), 6.0, 4.0));
 }
 
 fn bump_name(s: &str) -> String {

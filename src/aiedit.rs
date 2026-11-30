@@ -2,8 +2,9 @@
 //! Each change is applied by the person with a button; the caller makes the undo checkpoint.
 
 use crate::ai::AiAction;
-use crate::app::App;
+use crate::app::{App, Mode, Sel};
 use crate::model::*;
+use std::collections::HashSet;
 
 fn kind_from_name(s: &str) -> Option<Kind> {
     let k = s.to_lowercase().replace(['-', ' '], "_");
@@ -122,6 +123,8 @@ impl App {
             custom: custom.map(|c| Box::new(c.clone())),
             lcsc: String::new(),
             fp_over: None,
+            sim: None,
+            group_id: 0,
         };
         let mut pos = start;
         for _ in 0..60 {
@@ -315,34 +318,58 @@ impl App {
             "MOVE" => {
                 let ci = self.project.find_ref(a.arg(0)).ok_or(format!("There is no part called {}.", a.arg(0)))?;
                 let xy = parse_xy(a.arg(1)).or_else(|| a.get("at").and_then(parse_xy)).ok_or("MOVE needs x,y.")?;
-                let old: Vec<(i32, i32)> = {
-                    let c = &self.project.components[ci];
-                    c.info().pins.iter().map(|p| c.pin_pos(p)).collect()
+                let c = &self.project.components[ci];
+                let (id, reference, dv) = (c.id, c.reference.clone(), (snap(xy.0) - c.pos.0, snap(xy.1) - c.pos.1));
+                let sel = self.project.group_mates(Sel::Comp(id));
+                let ids: HashSet<u32> = sel.iter().filter_map(|s| if let Sel::Comp(i) = s { Some(*i) } else { None }).collect();
+                let internal = self.internal_wiring(&sel, false);
+                let pins = |p: &Project| -> Vec<(i32, i32)> {
+                    p.components.iter().filter(|c| ids.contains(&c.id)).flat_map(|c| c.info().pins.iter().map(|pd| c.pin_pos(pd)).collect::<Vec<_>>()).collect()
                 };
-                let marks = self.nc_marks(&[self.project.components[ci].id].into());
-                self.project.components[ci].pos = (snap(xy.0), snap(xy.1));
+                let old = pins(&self.project);
+                let marks = self.nc_marks(&ids);
+                let add = |q: (i32, i32)| (q.0 + dv.0, q.1 + dv.1);
+                for c in self.project.components.iter_mut().filter(|c| ids.contains(&c.id)) {
+                    c.pos = add(c.pos);
+                }
                 self.place_nc_marks(&marks);
-                let c = self.project.components[ci].clone();
-                let new: Vec<(i32, i32)> = c.info().pins.iter().map(|p| c.pin_pos(p)).collect();
-                for w in self.project.wires.iter_mut() {
-                    for (o, n) in old.iter().zip(new.iter()) {
-                        if w.a == *o {
-                            w.a = *n;
-                        }
-                        if w.b == *o {
-                            w.b = *n;
-                        }
+                for (i, w) in self.project.wires.iter_mut().enumerate() {
+                    let whole = internal.contains(&Sel::Wire(i));
+                    if whole || old.contains(&w.a) {
+                        w.a = add(w.a);
+                    }
+                    if whole || old.contains(&w.b) {
+                        w.b = add(w.b);
                     }
                 }
-                Ok(format!("moved {} on the schematic", c.reference))
+                for (i, l) in self.project.labels.iter_mut().enumerate() {
+                    if internal.contains(&Sel::Label(i)) {
+                        l.pos = add(l.pos);
+                    }
+                }
+                for (i, n) in self.project.notes.iter_mut().enumerate() {
+                    if sel.contains(&Sel::Note(i)) {
+                        n.shift(dv);
+                    }
+                }
+                Ok(format!("moved {}{} on the schematic", reference, if sel.len() > 1 { " and its group" } else { "" }))
             }
             "ROTATE" => {
                 let ci = self.project.find_ref(a.arg(0)).ok_or(format!("There is no part called {}.", a.arg(0)))?;
-                let marks = self.nc_marks(&[self.project.components[ci].id].into());
+                let (id, reference) = (self.project.components[ci].id, self.project.components[ci].reference.clone());
+                if self.project.is_grouped(Sel::Comp(id)) {
+                    // The whole group turns together.
+                    let (mode, sel, group) = (self.mode, self.sel, std::mem::take(&mut self.group));
+                    self.mode = Mode::Schematic;
+                    self.set_selection(vec![Sel::Comp(id)]);
+                    self.rotate_group_now();
+                    (self.mode, self.sel, self.group) = (mode, sel, group);
+                    return Ok(format!("rotated {} and its group", reference));
+                }
+                let marks = self.nc_marks(&[id].into());
                 self.project.components[ci].rot = (self.project.components[ci].rot + 1) % 4;
                 self.place_nc_marks(&marks);
-                let c = &self.project.components[ci];
-                Ok(format!("rotated {}", c.reference))
+                Ok(format!("rotated {}", reference))
             }
             "PLACE" => {
                 let ci = self.project.find_ref(a.arg(0)).ok_or(format!("There is no part called {}.", a.arg(0)))?;
@@ -350,12 +377,16 @@ impl App {
                     return Err(format!("{} has no footprint to place.", a.arg(0)));
                 }
                 let xy = parse_xy(a.arg(1)).or_else(|| a.get("at").and_then(parse_xy)).ok_or("PLACE needs x,y in mm.")?;
-                let c = &mut self.project.components[ci];
-                c.pcb_pos = (snap_f(xy.0, 0.05), snap_f(xy.1, 0.05));
-                if a.get("rot").is_some() {
-                    c.pcb_rot = parse_rot(a.get("rot"));
+                let c = &self.project.components[ci];
+                let (id, reference) = (c.id, c.reference.clone());
+                let to = (snap_f(xy.0, 0.05), snap_f(xy.1, 0.05));
+                let turns = if a.get("rot").is_some() { (parse_rot(a.get("rot")) % 4 + 4 - c.pcb_rot % 4) % 4 } else { 0 };
+                let grouped = self.project.is_grouped(Sel::Comp(id));
+                if grouped {
+                    self.analyze();
                 }
-                Ok(format!("placed {} on the board at {:.2}, {:.2} mm", c.reference, c.pcb_pos.0, c.pcb_pos.1))
+                self.place_with_group(id, to, turns);
+                Ok(format!("placed {}{} on the board at {:.2}, {:.2} mm", reference, if grouped { " (with its group)" } else { "" }, to.0, to.1))
             }
             "ROUTE" => {
                 let (ca, pa) = self.pin_of(a.arg(0))?;

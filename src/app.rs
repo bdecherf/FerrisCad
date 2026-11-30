@@ -26,6 +26,8 @@ pub enum Sel {
     Via(usize),
     Text(usize),
     Zone(usize),
+    /// A mounting hole.
+    Hole(usize),
     /// A schematic annotation.
     Note(usize),
 }
@@ -49,6 +51,7 @@ pub enum PcbTool {
     Via,
     Text,
     Zone,
+    Hole,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +102,7 @@ pub enum Drag {
         tracks: Vec<(usize, (f32, f32), (f32, f32), bool, bool)>,
         vias: Vec<(usize, (f32, f32))>,
         texts: Vec<(usize, (f32, f32))>,
+        holes: Vec<(usize, (f32, f32))>,
     },
 }
 
@@ -173,6 +177,9 @@ pub struct App {
     /// Copper zone being drawn (corners so far) and the net a new zone gets.
     pub zone_draft: Vec<(f32, f32)>,
     pub zone_net: String,
+    /// Distance (mm) from the board edges to the centre of the corner mounting holes.
+    pub hole_inset: f32,
+    pub find: crate::find::FindState,
     /// Copper layers hidden in the board view.
     pub hidden_layers: Vec<Layer>,
     pub cam3d: crate::view3d::Cam3D,
@@ -187,6 +194,7 @@ pub struct App {
     pub erc: Vec<Issue>,
     pub drc: Vec<Issue>,
     pub sim: SimResult,
+    pub spice: crate::spiceui::SpiceState,
     pub conn: PcbConn,
     pub analysis_dirty: bool,
     pub show_voltages: bool,
@@ -215,7 +223,7 @@ pub struct App {
     pub external_change: bool,
     pub edited_since_load: bool,
     /// Folder of the open project (the AI may read it if allowed).
-    project_dir: Option<PathBuf>,
+    pub project_dir: Option<PathBuf>,
     folder_pick: Option<Receiver<Option<PathBuf>>>,
     new_doc_dir: String,
     online_query: String,
@@ -229,6 +237,70 @@ pub struct App {
     frame: u64,
     shot_requested: bool,
     shot_started: Option<std::time::Instant>,
+}
+
+/// Screw presets, hole and keep-clear diameters. Returns (changed, an edit just started).
+fn hole_size_editor(ui: &mut egui::Ui, drill: &mut f32, head: &mut f32) -> (bool, bool) {
+    let (mut changed, mut started) = (false, false);
+    ui.horizontal_wrapped(|ui| {
+        for (name, d, h) in HOLE_PRESETS {
+            let on = (*drill - d).abs() < 1e-3 && (*head - h).abs() < 1e-3;
+            if ui.selectable_label(on, name).on_hover_text(format!("{} mm hole, {} mm kept clear", d, h)).clicked() && !on {
+                (*drill, *head) = (d, h);
+                (changed, started) = (true, true);
+            }
+        }
+    });
+    for (label, v, help) in [("Hole", &mut *drill, "Drilled diameter"), ("Keep clear", &mut *head, "Diameter left free for the screw head or washer")] {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let r = ui.add(egui::DragValue::new(v).speed(0.05).range(0.5..=30.0).max_decimals(2).suffix(" mm")).on_hover_text(help);
+            changed |= r.changed();
+            started |= r.drag_started() || r.gained_focus();
+        });
+    }
+    *head = head.max(*drill);
+    (changed, started)
+}
+
+/// Diameter and hole fields plus common sizes. Returns (a value changed, an edit started:
+/// the moment to record an undo step).
+fn via_size_editor(ui: &mut egui::Ui, size: &mut f32, drill: &mut f32) -> (bool, bool) {
+    let (mut changed, mut started) = (false, false);
+    for (label, is_size) in [("Diameter", true), ("Hole", false)] {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let (v, range) = if is_size { (&mut *size, VIA_MIN_SIZE..=5.0) } else { (&mut *drill, VIA_MIN_DRILL..=4.9) };
+            let r = ui.add(egui::DragValue::new(v).speed(0.01).range(range).max_decimals(3).suffix(" mm"));
+            started |= r.drag_started() || r.gained_focus();
+            if r.changed() {
+                changed = true;
+                // Keep a copper ring around the hole: the other value gives way.
+                if is_size {
+                    *drill = drill.min(*size - VIA_MIN_RING);
+                } else {
+                    *size = size.max(*drill + VIA_MIN_RING);
+                }
+            }
+        });
+    }
+    ui.horizontal_wrapped(|ui| {
+        for (s, d) in [(0.8_f32, 0.4_f32), (0.6, 0.3), (0.45, 0.2)] {
+            let current = (*size - s).abs() < 1e-4 && (*drill - d).abs() < 1e-4;
+            if ui.selectable_label(current, format!("{}/{}", s, d)).on_hover_text(format!("{} mm via with a {} mm hole", s, d)).clicked() && !current {
+                (*size, *drill) = (s, d);
+                changed = true;
+                started = true;
+            }
+        }
+    });
+    (changed, started)
+}
+
+fn via_filled_editor(ui: &mut egui::Ui, filled: &mut bool) -> bool {
+    ui.checkbox(filled, "Filled & capped")
+        .on_hover_text("Hole filled with resin and plated flat, so the via can sit in a solder pad. May cost extra: select it when ordering.")
+        .changed()
 }
 
 fn default_dir() -> PathBuf {
@@ -313,6 +385,8 @@ impl App {
             route_layer: Layer::Front,
             zone_draft: vec![],
             zone_net: String::new(),
+            hole_inset: 4.0,
+            find: Default::default(),
             hidden_layers: vec![],
             cam3d: Default::default(),
             text_input: "FerrisCad".into(),
@@ -324,6 +398,7 @@ impl App {
             erc: vec![],
             drc: vec![],
             sim: SimResult::default(),
+            spice: Default::default(),
             conn: PcbConn::default(),
             analysis_dirty: true,
             show_voltages: true,
@@ -418,12 +493,14 @@ impl App {
                 self.project.components.iter().flat_map(|c| c.info().pins.iter().map(|pd| c.pin_pos(pd)).collect::<Vec<_>>()).collect();
             self.project.no_connects.retain(|q| pins.contains(q));
         }
+        self.project.drop_lone_groups();
         self.nl = build_netlist(&self.project);
         self.erc = checks::erc(&self.project, &self.nl);
         let (d, c) = checks::drc(&self.project, &self.nl);
         self.drc = d;
         self.conn = c;
         self.sim = sim::simulate(&self.project, &self.nl);
+        self.spice_apply();
         let valid = match self.sel {
             Sel::Comp(id) => self.project.find(id).is_some(),
             Sel::Text(i) => i < self.project.texts.len(),
@@ -432,6 +509,7 @@ impl App {
             Sel::Track(i) => i < self.project.tracks.len(),
             Sel::Via(i) => i < self.project.vias.len(),
             Sel::Zone(i) => i < self.project.zones.len(),
+            Sel::Hole(i) => i < self.project.holes.len(),
             Sel::Note(i) => i < self.project.notes.len(),
             Sel::None => true,
         };
@@ -445,7 +523,7 @@ impl App {
     }
 
     pub fn all_issues(&self) -> Vec<Issue> {
-        let mut v: Vec<Issue> = self.erc.iter().chain(self.sim.issues.iter()).chain(self.drc.iter()).cloned().collect();
+        let mut v: Vec<Issue> = self.erc.iter().chain(self.sim.issues.iter()).chain(self.drc.iter()).cloned().chain(self.spice_issues()).collect();
         v.sort_by_key(|i| i.severity);
         v
     }
@@ -486,6 +564,7 @@ impl App {
                 return;
             }
         }
+        self.expand_selection();
         if !self.group.is_empty() {
             self.rotate_group();
             return;
@@ -553,6 +632,12 @@ impl App {
                 self.checkpoint();
                 self.project.vias.remove(i);
             }
+            Sel::Hole(i) => {
+                self.checkpoint();
+                if i < self.project.holes.len() {
+                    self.project.holes.remove(i);
+                }
+            }
             Sel::Note(i) => {
                 self.checkpoint();
                 if i < self.project.notes.len() {
@@ -613,6 +698,7 @@ impl App {
         let prefix = c.info().prefix;
         self.project.next_id = self.project.next_id.max(self.project.components.iter().map(|c| c.id).max().unwrap_or(0)) + 1;
         c.id = self.project.next_id;
+        c.group_id = 0;
         if !c.kind.is_power() {
             let r: String = c.reference.chars().take_while(|ch| !ch.is_ascii_digit()).collect();
             c.reference = self.project.next_ref(if r.is_empty() { prefix } else { &r });
@@ -846,7 +932,7 @@ impl App {
 
     // ------------------------------------------------------------ AI
 
-    fn push_msg(&mut self, role: Role, raw: String) {
+    pub fn push_msg(&mut self, role: Role, raw: String) {
         let (text, actions) = if role == Role::Assistant { ai::parse_actions(&raw) } else { (raw.clone(), vec![]) };
         let refs = if role == Role::Assistant { ai::mentioned_refs(&text, &self.project) } else { vec![] };
         let applied = vec![false; actions.len()];
@@ -868,7 +954,7 @@ impl App {
             self.push_msg(Role::Assistant, a);
             return;
         }
-        let report = ai::circuit_report(&self.project, &self.nl, &issues, &self.sim, &self.conn);
+        let report = ai::circuit_report(&self.project, &self.nl, &issues, &self.sim, &self.conn) + &self.spice_report();
         self.ai.project_dir = self.project_dir.clone();
         let system = ai::system_prompt(&report) + &self.ai.files_note();
         let mut hist: History = vec![];
@@ -963,6 +1049,10 @@ impl App {
                 self.save_to(&p);
             }
         }
+        if cmd && pressed(Key::F) {
+            self.open_find();
+            return;
+        }
         if ctx.wants_keyboard_input() {
             return;
         }
@@ -980,6 +1070,14 @@ impl App {
         }
         if cmd && pressed(Key::D) {
             self.duplicate_selection();
+            return;
+        }
+        if cmd && pressed(Key::G) {
+            if shift {
+                self.ungroup_selected();
+            } else {
+                self.group_selected();
+            }
             return;
         }
         if cmd && pressed(Key::A) {
@@ -1036,6 +1134,9 @@ impl App {
                 if pressed(Key::Z) {
                     self.pcb_tool = PcbTool::Zone;
                 }
+                if pressed(Key::H) {
+                    self.pcb_tool = PcbTool::Hole;
+                }
                 if pressed(Key::V) {
                     if self.route.is_some() {
                         let next = self.route_layer.other();
@@ -1083,9 +1184,9 @@ impl App {
             }
         }
         if self.frame == 3 && std::env::var_os("FERRISCAD_TEST_TEXT").is_some() {
-            self.project.texts.push(BoardText { text: "FerrisCad LED v1.0".into(), pos: (30.0, 3.5), size: 2.0, rot: 0, layer: TextLayer::SilkFront });
-            self.project.texts.push(BoardText { text: "Made with Rust".into(), pos: (30.0, 38.0), size: 1.5, rot: 0, layer: TextLayer::SilkBack });
-            self.project.texts.push(BoardText { text: "GND 5V".into(), pos: (56.0, 20.0), size: 1.5, rot: 1, layer: TextLayer::Copper(Layer::Front) });
+            self.project.texts.push(BoardText { text: "FerrisCad LED v1.0".into(), pos: (30.0, 3.5), size: 2.0, rot: 0, layer: TextLayer::SilkFront, group_id: 0 });
+            self.project.texts.push(BoardText { text: "Made with Rust".into(), pos: (30.0, 38.0), size: 1.5, rot: 0, layer: TextLayer::SilkBack, group_id: 0 });
+            self.project.texts.push(BoardText { text: "GND 5V".into(), pos: (56.0, 20.0), size: 1.5, rot: 1, layer: TextLayer::Copper(Layer::Front), group_id: 0 });
             self.sel = Sel::Text(0);
             self.analysis_dirty = true;
         }
@@ -1210,6 +1311,19 @@ impl App {
                     self.delete_selection();
                     ui.close_menu();
                 }
+                if ui.button("Find a part…    Ctrl+F").clicked() {
+                    self.open_find();
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui.add_enabled(self.can_group(), egui::Button::new("Group      Ctrl+G")).on_hover_text("Grouped parts and texts always move together").clicked() {
+                    self.group_selected();
+                    ui.close_menu();
+                }
+                if ui.add_enabled(self.can_ungroup(), egui::Button::new("Ungroup      Ctrl+Shift+G")).clicked() {
+                    self.ungroup_selected();
+                    ui.close_menu();
+                }
                 ui.separator();
                 if ui.button("Blocks…").on_hover_text("Save part of the circuit as a reusable block, or insert one").clicked() {
                     self.blocks.open = true;
@@ -1292,6 +1406,9 @@ impl App {
             if ui.button("🗑 Delete").on_hover_text("Delete the selection (Del)").clicked() {
                 self.delete_selection();
             }
+            if ui.button("🔍 Find").on_hover_text("Find a part by its reference (Ctrl+F)").clicked() {
+                self.open_find();
+            }
             if ui.button("⛶ Fit").on_hover_text("Zoom to fit (Home)").clicked() {
                 self.fit_sch = true;
                 self.fit_pcb = true;
@@ -1317,7 +1434,10 @@ impl App {
                     format!("{} error{}", e, if e == 1 { "" } else { "s" }),
                     if e > 0 { Color32::from_rgb(200, 50, 50) } else { Color32::from_rgb(60, 150, 80) },
                 );
-                let simtxt = if self.sim.ok { "DC sim ✔" } else { "DC sim —" };
+                if ui.button("📈 Simulate").on_hover_text("SPICE simulation with ngspice").clicked() {
+                    self.spice.open = true;
+                }
+                let simtxt = if self.spice_shown() { "SPICE DC ✔" } else if self.sim.ok { "DC sim ✔" } else { "DC sim —" };
                 chip(ui, simtxt.into(), Color32::from_rgb(70, 110, 170));
                 ui.label(RichText::new(format!("{}{}", self.project.name, if self.dirty { " •" } else { "" })).color(Color32::DARK_GRAY));
             });
@@ -1457,6 +1577,12 @@ impl App {
                     if Self::tool_button(ui, self.pcb_tool == PcbTool::Zone, "▨  Copper zone", "Draw a copper pour (Z): click the corners, double-click or Enter to close") {
                         self.pcb_tool = PcbTool::Zone;
                     }
+                    if Self::tool_button(ui, self.pcb_tool == PcbTool::Hole, "◎  Mounting hole", "Drill a hole to screw the board in place (H)") {
+                        self.pcb_tool = PcbTool::Hole;
+                    }
+                    if self.pcb_tool == PcbTool::Hole {
+                        self.new_hole_settings(ui);
+                    }
                     if self.pcb_tool == PcbTool::Zone {
                         let mut names: Vec<String> = self.nl.nets.iter().filter(|n| !n.pins.is_empty()).map(|n| n.name.clone()).collect();
                         names.sort();
@@ -1493,6 +1619,7 @@ impl App {
                         });
                     }
                     ui.add_space(6.0);
+                    self.new_via_settings(ui);
                     ui.horizontal(|ui| {
                         ui.label("Clearance");
                         let mut c = self.project.board.clearance;
@@ -1609,6 +1736,184 @@ impl App {
         });
     }
 
+    /// Size of the mounting holes placed from now on, and the four-corner shortcut.
+    fn new_hole_settings(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::none().fill(Color32::from_rgb(232, 238, 250)).rounding(6.0).inner_margin(6.0).show(ui, |ui| {
+            let (mut drill, mut head) = (self.project.board.hole_drill, self.project.board.hole_head);
+            if hole_size_editor(ui, &mut drill, &mut head).0 {
+                (self.project.board.hole_drill, self.project.board.hole_head) = (drill, head);
+                self.dirty = true;
+                self.edited_since_load = true;
+            }
+            ui.label(RichText::new("Click on the board to place a hole.").small().color(Color32::GRAY));
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label("From edges");
+                ui.add(egui::DragValue::new(&mut self.hole_inset).speed(0.25).range(1.0..=50.0).suffix(" mm"))
+                    .on_hover_text("Distance from each board edge to the centre of the hole");
+            });
+            if ui.button("Add a hole in each corner").clicked() {
+                self.add_corner_holes();
+            }
+        });
+    }
+
+    /// One hole near each corner of the board, `hole_inset` from both edges.
+    pub fn add_corner_holes(&mut self) {
+        let b = self.project.board.clone();
+        let d = self.hole_inset;
+        if b.x1 - b.x0 < 2.0 * d || b.y1 - b.y0 < 2.0 * d {
+            self.status = "The board is too small for holes that far from the edges.".into();
+            return;
+        }
+        let new: Vec<(f32, f32)> = [(b.x0 + d, b.y0 + d), (b.x1 - d, b.y0 + d), (b.x1 - d, b.y1 - d), (b.x0 + d, b.y1 - d)]
+            .into_iter()
+            .filter(|q| !self.project.holes.iter().any(|h| (h.pos.0 - q.0).hypot(h.pos.1 - q.1) < 0.01))
+            .collect();
+        if new.is_empty() {
+            self.status = "There is already a hole in each corner.".into();
+            return;
+        }
+        self.checkpoint();
+        self.status = format!("Added {} mounting hole(s). Check the Problems list for parts or copper in the way.", new.len());
+        for q in new {
+            self.project.holes.push(b.new_hole(q));
+        }
+    }
+
+    /// Size and position of the selected holes (the first one's size is shown).
+    fn hole_properties(&mut self, ui: &mut egui::Ui, holes: Vec<usize>) {
+        let Some(h) = holes.first().and_then(|&i| self.project.holes.get(i)).cloned() else { return };
+        let (mut drill, mut head) = (h.drill, h.head);
+        if holes.len() > 1 {
+            ui.label(format!("Size of the {} selected holes:", holes.len()));
+        }
+        let (changed, started) = hole_size_editor(ui, &mut drill, &mut head);
+        if started {
+            self.checkpoint();
+        }
+        if changed {
+            for &i in &holes {
+                if let Some(h) = self.project.holes.get_mut(i) {
+                    (h.drill, h.head) = (drill, head);
+                }
+            }
+            self.analysis_dirty = true;
+            self.dirty = true;
+        }
+        if holes.len() == 1 {
+            // Position measured from the top-left corner of the board.
+            let (x0, y0) = (self.project.board.x0, self.project.board.y0);
+            let (mut x, mut y) = (h.pos.0 - x0, h.pos.1 - y0);
+            let (mut moved, mut begin) = (false, false);
+            for (label, v) in [("From left", &mut x), ("From top", &mut y)] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let r = ui.add(egui::DragValue::new(v).speed(0.25).max_decimals(3).suffix(" mm"));
+                    moved |= r.changed();
+                    begin |= r.drag_started() || r.gained_focus();
+                });
+            }
+            if begin {
+                self.checkpoint();
+            }
+            if moved {
+                self.project.holes[holes[0]].pos = (x0 + x, y0 + y);
+                self.analysis_dirty = true;
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Size of the vias placed from now on (Add via tool, and V while routing).
+    fn new_via_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("NEW VIAS").small().strong().color(Color32::GRAY));
+        let (mut size, mut drill) = (self.project.board.via_size, self.project.board.via_drill);
+        if via_size_editor(ui, &mut size, &mut drill).0 {
+            (self.project.board.via_size, self.project.board.via_drill) = (size, drill);
+            self.dirty = true;
+            self.edited_since_load = true;
+        }
+        if via_filled_editor(ui, &mut self.project.board.via_filled) {
+            self.dirty = true;
+            self.edited_since_load = true;
+        }
+        let filled = self.project.board.via_filled;
+        let unlike: Vec<usize> = (0..self.project.vias.len()).filter(|&i| self.project.vias[i].filled != filled).collect();
+        if !unlike.is_empty() {
+            let verb = if filled { "Fill" } else { "Unfill" };
+            let label = format!("{} {} existing via{}", verb, unlike.len(), if unlike.len() > 1 { "s" } else { "" });
+            if ui.button(label).on_hover_text("Apply this setting to the vias already on the board (Ctrl+Z goes back)").clicked() {
+                self.checkpoint();
+                self.set_via_filled(&unlike, filled);
+                self.status = format!("{} via(s) are now {}.", unlike.len(), if filled { "filled & capped" } else { "not filled" });
+            }
+        }
+        let differ: Vec<usize> =
+            (0..self.project.vias.len()).filter(|&i| (self.project.vias[i].size - size).abs() > 1e-4 || (self.project.vias[i].drill_mm() - drill).abs() > 1e-4).collect();
+        if !differ.is_empty() {
+            let label = format!("Resize {} existing via{}", differ.len(), if differ.len() > 1 { "s" } else { "" });
+            if ui.button(label).on_hover_text("Give the vias already on the board this size (Ctrl+Z goes back)").clicked() {
+                self.checkpoint();
+                self.set_via_size(&differ, size, drill);
+                self.status = format!("Vias are now {:.2} mm with a {:.2} mm hole.", size, drill);
+            }
+        }
+        ui.add_space(4.0);
+    }
+
+    /// Size and hole of the selected vias (the first one's values are shown).
+    fn via_properties(&mut self, ui: &mut egui::Ui, vias: Vec<usize>) {
+        let Some(v) = vias.first().and_then(|&i| self.project.vias.get(i)) else { return };
+        let (mut size, mut drill) = (v.size, v.drill_mm());
+        if vias.len() > 1 {
+            ui.label(format!("Size of the {} selected vias:", vias.len()));
+        }
+        let (changed, started) = via_size_editor(ui, &mut size, &mut drill);
+        if started {
+            self.checkpoint();
+        }
+        if changed {
+            self.set_via_size(&vias, size, drill);
+        }
+        let Some(mut filled) = vias.first().and_then(|&i| self.project.vias.get(i)).map(|v| v.filled) else { return };
+        if via_filled_editor(ui, &mut filled) {
+            self.checkpoint();
+            self.set_via_filled(&vias, filled);
+        }
+    }
+
+    pub fn set_via_filled(&mut self, vias: &[usize], filled: bool) {
+        for &i in vias {
+            if let Some(v) = self.project.vias.get_mut(i) {
+                v.filled = filled;
+            }
+        }
+        self.analysis_dirty = true;
+        self.dirty = true;
+    }
+
+    pub fn set_via_size(&mut self, vias: &[usize], size: f32, drill: f32) {
+        for &i in vias {
+            if let Some(v) = self.project.vias.get_mut(i) {
+                (v.size, v.drill) = (size, drill);
+            }
+        }
+        self.analysis_dirty = true;
+        self.dirty = true;
+    }
+
+    fn group_buttons(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if self.can_group() && ui.button("🔗 Group").on_hover_text("Grouped parts and texts always move together (Ctrl+G)").clicked() {
+                self.group_selected();
+            }
+            if self.can_ungroup() && ui.button("Ungroup").on_hover_text("Ctrl+Shift+G").clicked() {
+                self.ungroup_selected();
+            }
+        });
+    }
+
     fn properties(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new("PROPERTIES").small().strong().color(Color32::GRAY));
         let mut ask: Option<String> = None;
@@ -1621,19 +1926,30 @@ impl App {
             let tracks = n(|s| matches!(s, Sel::Track(_)));
             let vias = n(|s| matches!(s, Sel::Via(_)));
             let notes = n(|s| matches!(s, Sel::Note(_)));
+            let texts = n(|s| matches!(s, Sel::Text(_)));
+            let holes = n(|s| matches!(s, Sel::Hole(_)));
             ui.label(RichText::new(format!("{} items selected", g.len())).strong().size(15.0));
             let mut lines = vec![];
-            for (k, label) in [(parts, "part"), (wires, "wire"), (labels, "label"), (tracks, "track"), (vias, "via"), (notes, "annotation")] {
+            for (k, label) in [(parts, "part"), (wires, "wire"), (labels, "label"), (tracks, "track"), (vias, "via"), (notes, "annotation"), (texts, "board text"), (holes, "mounting hole")] {
                 if k > 0 {
                     lines.push(format!("{} {}{}", k, label, if k > 1 { "s" } else { "" }));
                 }
             }
             ui.label(lines.join(", "));
+            if vias > 0 {
+                let ids = self.group.iter().filter_map(|s| if let Sel::Via(i) = s { Some(*i) } else { None }).collect();
+                self.via_properties(ui, ids);
+            }
+            if holes > 0 {
+                let ids = self.group.iter().filter_map(|s| if let Sel::Hole(i) = s { Some(*i) } else { None }).collect();
+                self.hole_properties(ui, ids);
+            }
             ui.label(
                 RichText::new("Drag any selected item to move them together. Shift+click adds or removes an item.")
                     .small()
                     .color(Color32::GRAY),
             );
+            self.group_buttons(ui);
             ui.horizontal(|ui| {
                 if ui.button("🗑 Delete all").on_hover_text("Del").clicked() {
                     self.delete_group();
@@ -1644,6 +1960,10 @@ impl App {
                 }
             });
             return;
+        }
+        if self.can_ungroup() {
+            ui.label(RichText::new("In a group: it moves with the rest of it.").small().color(Color32::GRAY));
+            self.group_buttons(ui);
         }
         match self.sel {
             Sel::None => {
@@ -1762,6 +2082,7 @@ impl App {
                         ui.end_row();
                     }
                 });
+                self.model_properties(ui, id);
                 if let Some(v) = flip {
                     self.set_value(id, v);
                 }
@@ -1909,11 +2230,20 @@ impl App {
                 }
             }
             Sel::Zone(i) => self.zone_properties(ui, i),
+            Sel::Hole(i) => {
+                ui.label(RichText::new("Mounting hole").strong().size(15.0));
+                ui.label(RichText::new("Not plated: it connects nothing.").small().color(Color32::GRAY));
+                self.hole_properties(ui, vec![i]);
+                if ui.button("🗑 Delete hole").clicked() {
+                    self.delete_selection();
+                }
+            }
             Sel::Note(i) => self.note_properties(ui, i),
             Sel::Via(i) => {
                 ui.label(RichText::new("Via").strong().size(15.0));
                 let net = self.conn.via_net(i).map(|n| self.nl.nets[n].name.clone()).unwrap_or_else(|| "(none)".into());
                 ui.label(format!("Net: {}", net));
+                self.via_properties(ui, vec![i]);
                 if ui.button("🗑 Delete via").clicked() {
                     self.delete_selection();
                 }
@@ -2292,7 +2622,7 @@ impl App {
             ui.toggle_value(&mut self.show_filter[0], RichText::new(format!("{} error{}", counts[0], if counts[0] == 1 { "" } else { "s" })).color(Color32::from_rgb(200, 50, 50)));
             ui.toggle_value(&mut self.show_filter[1], RichText::new(format!("{} warning{}", counts[1], if counts[1] == 1 { "" } else { "s" })).color(Color32::from_rgb(200, 130, 0)));
             ui.toggle_value(&mut self.show_filter[2], RichText::new(format!("{} note{}", counts[2], if counts[2] == 1 { "" } else { "s" })).color(Color32::from_rgb(60, 110, 180)));
-            ui.label(RichText::new("· checked live: wiring (ERC), DC simulation (SIM), board (DRC)").small().color(Color32::GRAY));
+            ui.label(RichText::new("· checked live: wiring (ERC), DC simulation (SIM), board (DRC) · ngspice on request (SPICE)").small().color(Color32::GRAY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(!pending && !issues.is_empty(), egui::Button::new("💬 Explain these to me")).clicked() {
                     acts.push(Act::Ask("Explain the problems the checker found, most important first, and tell me how to fix each one.".into()));
@@ -2428,7 +2758,18 @@ impl App {
             self.analyze();
             self.analysis_dirty = false;
         }
-        match crate::kicad_export::export(&self.project, &self.nl, &self.conn, &pro) {
+        // KiCad only knows paths: give it the full one for models found outside the new folder.
+        let mut project = self.project.clone();
+        let places = self.spice_places();
+        let target = pro.parent().map(|d| d.to_path_buf()).unwrap_or_default();
+        for s in project.components.iter_mut().filter_map(|c| c.sim.as_mut()) {
+            if !s.library.contains('$') && !target.join(&s.library).is_file() {
+                if let Some(found) = places.find(&s.library) {
+                    s.library = found.canonicalize().unwrap_or(found).display().to_string();
+                }
+            }
+        }
+        match crate::kicad_export::export(&project, &self.nl, &self.conn, &pro) {
             Ok(files) => {
                 let missing: Vec<String> = files.iter().filter(|f| !f.is_file()).map(|f| f.display().to_string()).collect();
                 if !missing.is_empty() {
@@ -2717,9 +3058,10 @@ impl App {
                 (Mode::Schematic, SchTool::Place(_), _) => "Click to place · R rotates · Esc stops",
                 (Mode::Pcb, _, PcbTool::Route) => "Route: click a pad, click to bend, click the target pad · V via + switch layer · Esc ends",
                 (Mode::Pcb, _, PcbTool::Via) => "Click to drop a via",
+                (Mode::Pcb, _, PcbTool::Hole) => "Click to drill a mounting hole · Esc stops",
                 (Mode::Pcb, _, PcbTool::Zone) => "Zone: click the corners · double-click or Enter closes · Esc cancels",
                 (Mode::Pcb, _, PcbTool::Text) => "Click to place the text · R rotates the selected text · Esc stops",
-                (Mode::Schematic, _, _) => "Drag to move · drag on empty space to select several · Shift+click adds · Ctrl+A all · double-click edits a value",
+                (Mode::Schematic, _, _) => "Drag to move · drag on empty space to select several · Shift+click adds · Ctrl+A all · Ctrl+G groups · double-click edits a value",
                 _ => "Drag to move · drag on empty space to select several · Shift+click adds · scroll to zoom · right-drag to pan",
             };
             let text = if !self.hover_info.is_empty() { self.hover_info.clone() } else { self.status.clone() };
@@ -2814,8 +3156,14 @@ pub fn load_any(path: &str) -> Result<(Project, Vec<String>), String> {
         return Ok((im.project, im.notes));
     }
     let s = std::fs::read_to_string(pb).map_err(|e| e.to_string())?;
-    let p = serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())?;
-    Ok((p, vec![]))
+    let mut p = serde_json::from_str::<Project>(&s).map_err(|e| e.to_string())?;
+    let fixed = p.repair_ids();
+    let notes = if fixed.is_empty() {
+        vec![]
+    } else {
+        vec![format!("Repaired duplicate part ids in this file ({}). Save to keep the fix.", fixed.join(", "))]
+    };
+    Ok((p, notes))
 }
 
 /// Very small markdown renderer for assistant answers.
@@ -2861,6 +3209,7 @@ impl eframe::App for App {
         self.poll_ai();
         self.poll_online();
         self.poll_jlc();
+        self.poll_spice();
         self.watch_source();
         self.ai.project_dir = self.project_dir.clone();
         self.handle_keys(ctx);
@@ -2895,6 +3244,8 @@ impl eframe::App for App {
         self.jlc_window(ctx);
         self.blocks_window(ctx);
         self.fp_window(ctx);
+        self.spice_window(ctx);
+        self.find_window(ctx);
         self.take_screenshot(ctx);
     }
 }

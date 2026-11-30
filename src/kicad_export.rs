@@ -256,6 +256,17 @@ fn fp_body(c: &Component, angle: i32, nets: Option<(&Netlist, usize, &dyn Fn(Opt
             }
         }
     }
+    // Copper shapes (printed antennas and the like).
+    for poly in c.fp_copper() {
+        let pts: String = poly.pts.iter().map(|q| format!(" (xy {} {})", f(q.0), f(q.1))).collect();
+        let _ = writeln!(
+            out,
+            "\t\t(fp_poly (pts{}) (stroke (width 0) (type solid)) (fill solid) (layer \"{}\") (uuid {}))",
+            pts,
+            if poly.back { "B.Cu" } else { "F.Cu" },
+            q(&ids.next())
+        );
+    }
     // Pads.
     // One entry per pad: a pin may own several pads with the same number.
     let mut pad_list: Vec<(usize, PinDef, Option<f32>)> = vec![];
@@ -510,9 +521,19 @@ pub fn export(p: &Project, nl: &Netlist, conn: &PcbConn, pro_path: &Path) -> Res
         if !c.lcsc.trim().is_empty() {
             let _ = writeln!(sch, "\t\t(property \"LCSC\" {} (at {} 0) {})", q(c.lcsc.trim()), xy(c.pos), font_hidden(1.27));
         }
+        if let Some(s) = c.sim.as_deref().filter(|s| !s.library.trim().is_empty()) {
+            for (k, v) in [("Sim.Library", &s.library), ("Sim.Name", &s.name), ("Sim.Pins", &s.pins)] {
+                if !v.trim().is_empty() {
+                    let _ = writeln!(sch, "\t\t(property \"{}\" {} (at {} 0) {})", k, q(v.trim()), xy(c.pos), font_hidden(1.27));
+                }
+            }
+        }
         // Lets FerrisCad recognise the part again when the project is re-opened.
         let kind = serde_json::to_string(&c.kind).unwrap_or_default().trim_matches('"').to_string();
         let _ = writeln!(sch, "\t\t(property \"FerrisCad_Kind\" {} (at {} 0) {})", q(&kind), xy(c.pos), font_hidden(1.27));
+        if c.group_id != 0 {
+            let _ = writeln!(sch, "\t\t(property \"FerrisCad_Group\" \"{}\" (at {} 0) {})", c.group_id, xy(c.pos), font_hidden(1.27));
+        }
         for n in &pin_numbers[ci] {
             let _ = writeln!(sch, "\t\t(pin {} (uuid {}))", q(n), q(&ids.next()));
         }
@@ -635,6 +656,32 @@ pub fn export(p: &Project, nl: &Netlist, conn: &PcbConn, pro_path: &Path) -> Res
         }
         pcb.push_str("\t)\n");
     }
+    for (i, h) in p.holes.iter().enumerate() {
+        let name = format!("MountingHole_{}mm_Keepout_{}mm", f(h.drill), f(h.head));
+        // The courtyard circle records the keep-clear size; the pad clearance keeps KiCad's zone fills out of it.
+        let mut body = |reference: &str| {
+            format!(
+                "\t\t(attr exclude_from_pos_files exclude_from_bom)\n\t\t(property \"Reference\" {} (at 0 0 0) (layer \"F.SilkS\") (hide yes) (uuid {}) (effects (font (size 1 1) (thickness 0.15))))\n\t\t(property \"Value\" {} (at 0 0 0) (layer \"F.Fab\") (hide yes) (uuid {}) (effects (font (size 1 1) (thickness 0.15))))\n\t\t(fp_circle (center 0 0) (end {} 0) (stroke (width 0.05) (type default)) (fill none) (layer \"F.CrtYd\") (uuid {}))\n\t\t(pad \"\" np_thru_hole circle (at 0 0) (size {} {}) (drill {}) (layers \"*.Cu\" \"*.Mask\") (clearance {}) (uuid {}))\n",
+                q(reference),
+                q(&ids.next()),
+                q(&name),
+                q(&ids.next()),
+                f(h.head / 2.0),
+                q(&ids.next()),
+                f(h.drill),
+                f(h.drill),
+                f(h.drill),
+                f((h.head - h.drill) / 2.0),
+                q(&ids.next())
+            )
+        };
+        let placed = body(&format!("MH{}", i + 1));
+        if !fp_lib.contains_key(&name) {
+            let text = format!("(footprint {} (version 20240108) (generator \"ferriscad\") (generator_version \"1.0\") (layer \"F.Cu\")\n{})\n", q(&name), body("REF**"));
+            fp_lib.insert(name.clone(), text);
+        }
+        let _ = writeln!(pcb, "\t(footprint {} (layer \"F.Cu\") (uuid {}) (at {})\n{}\t)", q(&format!("FerrisCad:{}", name)), q(&ids.next()), pp(h.pos), placed);
+    }
     for (i, t) in p.tracks.iter().enumerate() {
         if !b.has(t.layer) {
             continue;
@@ -651,17 +698,25 @@ pub fn export(p: &Project, nl: &Netlist, conn: &PcbConn, pro_path: &Path) -> Res
             q(&ids.next())
         );
     }
+    let mut filled: Vec<String> = vec![];
     for (i, v) in p.vias.iter().enumerate() {
+        let id = q(&ids.next());
+        if v.filled {
+            filled.push(id.clone());
+        }
         let (num, _) = net_of(conn.via_net(i));
         let _ = writeln!(
             pcb,
             "\t(via (at {}) (size {}) (drill {}) (layers \"F.Cu\" \"B.Cu\") (net {}) (uuid {}))",
             pp(v.pos),
             f(v.size),
-            f((v.size * 0.5).max(0.3)),
+            f(v.drill_mm()),
             num,
-            q(&ids.next())
+            id
         );
+    }
+    if !filled.is_empty() {
+        let _ = writeln!(pcb, "\t(group {} (uuid {}) (members {}))", q(KICAD_FILLED_GROUP), q(&ids.next()), filled.join(" "));
     }
     for z in &p.zones {
         let Some(l) = z.layer.filter(|l| b.has(*l)) else { continue };
@@ -731,16 +786,22 @@ pub fn export(p: &Project, nl: &Netlist, conn: &PcbConn, pro_path: &Path) -> Res
     pcb.push_str(")\n");
 
     // ---------------------------------------------------------------- project
+    // Smallest via and hole used, so that KiCad's own minimums don't reject them.
+    let min_via = p.vias.iter().map(|v| v.size).fold(b.via_size.min(0.5), f32::min);
+    let min_hole = p.vias.iter().map(|v| v.drill_mm()).fold(b.via_drill.min(0.3), f32::min);
+    let min_ring = p.vias.iter().map(|v| (v.size - v.drill_mm()) / 2.0).fold(((b.via_size - b.via_drill) / 2.0).min(0.1), f32::min);
+    // Two decimals-safe numbers (0.45, not 0.44999998).
+    let mm = |v: f32| (v as f64 * 1000.0).round() / 1000.0;
     let pro = serde_json::json!({
         "meta": { "filename": format!("{}.kicad_pro", stem), "version": 1 },
-        "board": { "design_settings": { "defaults": {}, "rules": { "min_clearance": b.clearance } } },
+        "board": { "design_settings": { "defaults": {}, "rules": { "min_clearance": b.clearance, "min_via_diameter": mm(min_via), "min_through_hole_diameter": mm(min_hole), "min_via_annular_width": mm(min_ring) } } },
         "net_settings": {
             "classes": [{
                 "name": "Default",
                 "clearance": b.clearance,
                 "track_width": 0.25,
-                "via_diameter": 0.8,
-                "via_drill": 0.4
+                "via_diameter": mm(b.via_size),
+                "via_drill": mm(b.via_drill)
             }],
             "meta": { "version": 3 }
         },

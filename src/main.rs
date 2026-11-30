@@ -2,6 +2,8 @@
 //! FerrisCad: schematic capture + PCB layout with an AI assistant for circuit debugging.
 
 mod annot;
+mod spice;
+mod spiceui;
 mod ai;
 mod aiedit;
 mod blocks;
@@ -9,12 +11,14 @@ mod fpick;
 mod app;
 mod checks;
 mod filedlg;
+mod find;
 mod font;
 mod jlc;
 mod jlcui;
 mod kicad;
 mod kicad_export;
 mod model;
+mod grouping;
 mod multisel;
 mod online;
 mod pcb;
@@ -257,6 +261,182 @@ fn main() -> eframe::Result<()> {
                 }
                 return Ok(());
             }
+            "--group-test" => {
+                let mut app = app::App::with_ctx(egui::Context::default(), Some(PathBuf::from("/dev/null")), None);
+                app.analyze();
+                let id = |a: &app::App, r: &str| a.project.components[a.project.find_ref(r).unwrap()].id;
+                let ids: Vec<u32> = ["U2", "R2", "Q1", "R3", "D2"].iter().map(|r| id(&app, r)).collect();
+                let at = |a: &app::App| -> Vec<((i32, i32), (f32, f32))> {
+                    ids.iter().map(|&i| &a.project.components[a.project.find(i).unwrap()]).map(|c| (c.pos, c.pcb_pos)).collect()
+                };
+                let nets = |a: &app::App| -> std::collections::BTreeMap<String, String> {
+                    a.nl.pin_net.iter().map(|(&(ci, pi), &n)| (format!("{}.{}", a.project.components[ci].reference, pi), a.nl.nets[n].name.clone())).collect()
+                };
+                app.set_selection(ids.iter().map(|&i| app::Sel::Comp(i)).collect());
+                app.group_selected();
+                println!("{}", app.status);
+                // Selecting one member selects them all.
+                app.set_selection(vec![app::Sel::Comp(ids[1])]);
+                println!("click R2 selects {} parts", app.selection().len());
+                // Drag on the schematic, starting from a single selected member.
+                let (p0, n0) = (at(&app), nets(&app));
+                app.sel = app::Sel::Comp(ids[1]);
+                app.group.clear();
+                app.start_sch_group_drag((0, 0));
+                let d = app.drag.clone().unwrap();
+                app.drag_sch_group(&d, (200, 100));
+                app.drag = None;
+                app.analyze();
+                let ok = p0.iter().zip(at(&app)).all(|(a, b)| (b.0 .0 - a.0 .0, b.0 .1 - a.0 .1) == (200, 100) && a.1 == b.1);
+                println!("schematic drag moved all together: {} | connections kept: {}", ok, n0 == nets(&app));
+                // Same on the board.
+                app.mode = app::Mode::Pcb;
+                let (p0, u0) = (at(&app), app.conn.unrouted);
+                app.sel = app::Sel::Comp(ids[0]);
+                app.group.clear();
+                app.start_pcb_group_drag((0.0, 0.0));
+                let d = app.drag.clone().unwrap();
+                app.drag_pcb_group(&d, (3.0, 2.0));
+                app.drag = None;
+                app.analyze();
+                let ok = p0.iter().zip(at(&app)).all(|(a, b)| (b.1 .0 - a.1 .0 - 3.0).abs() < 1e-3 && (b.1 .1 - a.1 .1 - 2.0).abs() < 1e-3);
+                println!("board drag moved all together: {} | unrouted {} -> {}", ok, u0, app.conn.unrouted);
+                // Relative layout survives rotate, AI place and auto-arrange.
+                let spread = |a: &app::App| -> Vec<i32> {
+                    let p = at(a);
+                    p.iter().map(|q| (((q.1 .0 - p[0].1 .0).powi(2) + (q.1 .1 - p[0].1 .1).powi(2)).sqrt() * 10.0).round() as i32).collect()
+                };
+                let s0 = spread(&app);
+                app.sel = app::Sel::Comp(ids[0]);
+                app.group.clear();
+                app.rotate_selection();
+                app.analyze();
+                println!("rotate keeps layout: {}", s0 == spread(&app));
+                app.place_with_group(ids[2], (10.0, 10.0), 1);
+                println!("place with group keeps layout: {}", s0 == spread(&app));
+                app.project.auto_place();
+                println!("auto-arrange keeps layout: {}", s0 == spread(&app));
+                // Saved with the project, and through KiCad.
+                let back: model::Project = serde_json::from_str(&serde_json::to_string(&app.project).unwrap()).unwrap();
+                println!("saved file keeps group: {}", back.group_mates(app::Sel::Comp(ids[0])).len() == 5);
+                app.analyze();
+                let out = std::env::temp_dir().join("ferriscad-group-test").join("g.kicad_pro");
+                kicad_export::export(&app.project, &app.nl, &app.conn, &out).unwrap();
+                let k = kicad::import(&out).unwrap().project;
+                let r2 = k.components[k.find_ref("R2").unwrap()].id;
+                println!("KiCad round-trip keeps group: {}", k.group_mates(app::Sel::Comp(r2)).len() == 5);
+                app.sel = app::Sel::Comp(ids[3]);
+                app.group.clear();
+                app.ungroup_selected();
+                println!("after ungroup R2 alone: {}", app.project.group_mates(app::Sel::Comp(ids[1])).len() == 1);
+                // A part with its legend, on the schematic and on the board.
+                let r1 = id(&app, "R1");
+                app.project.notes.push(model::Note { kind: model::NoteKind::Text, a: (10, 10), b: (10, 10), text: "limit".into(), ..Default::default() });
+                app.project.texts.push(model::BoardText { text: "R LIMIT".into(), pos: (5.0, 5.0), size: 1.0, rot: 0, layer: model::TextLayer::SilkFront, group_id: 0 });
+                let (note, text) = (app.project.notes.len() - 1, app.project.texts.len() - 1);
+                app.set_selection(vec![app::Sel::Comp(r1), app::Sel::Note(note), app::Sel::Text(text)]);
+                app.group_selected();
+                app.analyze();
+                let get = |a: &app::App| {
+                    let c = &a.project.components[a.project.find(r1).unwrap()];
+                    (c.pos, c.pcb_pos, a.project.notes[note].a, a.project.texts[text].pos)
+                };
+                let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+                // Drag the note: the part follows on the schematic.
+                app.mode = app::Mode::Schematic;
+                app.set_selection(vec![app::Sel::Note(note)]);
+                let b = get(&app);
+                app.start_sch_group_drag((0, 0));
+                let d = app.drag.clone().unwrap();
+                app.drag_sch_group(&d, (50, 30));
+                app.drag = None;
+                app.analyze();
+                let a = get(&app);
+                let moved = |p: (i32, i32), q: (i32, i32)| (q.0 - p.0, q.1 - p.1) == (50, 30);
+                println!("dragging the note moves the part: {}", moved(b.0, a.0) && moved(b.2, a.2) && a.1 == b.1 && a.3 == b.3);
+                // Drag the board text: the footprint follows.
+                app.mode = app::Mode::Pcb;
+                app.sel = app::Sel::Text(text);
+                app.group.clear();
+                let b = get(&app);
+                app.start_pcb_group_drag((0.0, 0.0));
+                let d = app.drag.clone().unwrap();
+                app.drag_pcb_group(&d, (4.0, 1.0));
+                app.drag = None;
+                app.analyze();
+                let a = get(&app);
+                let moved = |p: (f32, f32), q: (f32, f32)| near(q, (p.0 + 4.0, p.1 + 1.0));
+                println!("dragging the board text moves the footprint: {}", moved(b.1, a.1) && moved(b.3, a.3) && a.0 == b.0 && a.2 == b.2);
+                let off = |a: &app::App| {
+                    let g = get(a);
+                    (((g.3 .0 - g.1 .0).hypot(g.3 .1 - g.1 .1)) * 10.0).round() as i32
+                };
+                let d0 = off(&app);
+                app.rotate_selection();
+                let turned = d0 == off(&app);
+                app.place_with_group(r1, (12.0, 12.0), 1);
+                let placed = d0 == off(&app);
+                app.project.auto_place();
+                println!("text keeps its place: rotate {} | place {} | auto-arrange {}", turned, placed, d0 == off(&app));
+                let back: model::Project = serde_json::from_str(&serde_json::to_string(&app.project).unwrap()).unwrap();
+                println!("saved file keeps part + texts: {}", back.group_mates(app::Sel::Comp(r1)).len() == 3);
+                return Ok(());
+            }
+            "--via-test" => {
+                // Small vias must keep their size everywhere they go.
+                let mut p = model::demo_project();
+                p.board.via_size = 0.45;
+                p.board.via_drill = 0.2;
+                let v = p.board.new_via((10.0, 10.0));
+                p.vias = vec![v, model::Via { pos: (20.0, 10.0), size: 0.8, drill: 0.0, filled: false }];
+                let nl = model::build_netlist(&p);
+                let (_, conn) = checks::drc(&p, &nl);
+                let dir = std::env::temp_dir().join("ferriscad-via-test");
+                let out = dir.join("v.kicad_pro");
+                kicad_export::export(&p, &nl, &conn, &out).unwrap();
+                let k = kicad::import(&out).unwrap().project;
+                println!("KiCad vias: {:?}", k.vias.iter().map(|v| (v.size, v.drill_mm())).collect::<Vec<_>>());
+                println!("KiCad new-via size: {} / {}", k.board.via_size, k.board.via_drill);
+                let pro = std::fs::read_to_string(&out).unwrap();
+                println!("{}", pro.lines().filter(|l| l.contains("min_via") || l.contains("min_through")).collect::<Vec<_>>().join(" "));
+                let e = jlc::export(&p, &conn, &dir.join("jlc")).unwrap();
+                println!("gerbers written: {}", e.files.len());
+                let old: model::Via = serde_json::from_str(r#"{"pos":[1.0,2.0],"size":0.8}"#).unwrap();
+                println!("old project via: hole {}", old.drill_mm());
+                return Ok(());
+            }
+            "--filled-via-test" => {
+                let mut p = model::demo_project();
+                // One via in an SMD pad (if the board has one), one off to the side.
+                let nl = model::build_netlist(&p);
+                let pad = checks::pad_items(&p, &nl).into_iter().find(|x| !x.tht).map(|x| x.pos).expect("an SMD pad");
+                p.board.via_size = 0.45;
+                p.board.via_drill = 0.2;
+                p.vias = vec![p.board.new_via(pad), p.board.new_via((1.0, 1.0))];
+                let fill_issues = |p: &model::Project| -> Vec<String> {
+                    let nl = model::build_netlist(p);
+                    checks::drc(p, &nl).0.into_iter().map(|i| i.message).filter(|m| m.contains("in a solder pad") || m.contains("too wide to fill")).collect()
+                };
+                println!("open via in pad: {:?}", fill_issues(&p));
+                p.vias[0].filled = true;
+                println!("filled via in pad: {} warnings", fill_issues(&p).len());
+                let mut wide = p.clone();
+                (wide.vias[0].size, wide.vias[0].drill) = (0.9, 0.6);
+                println!("filled 0.6 mm hole: {:?}", fill_issues(&wide));
+                let back: model::Project = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+                println!("saved file keeps filled: {:?}", back.vias.iter().map(|v| v.filled).collect::<Vec<_>>());
+                let old: model::Via = serde_json::from_str(r#"{"pos":[1.0,2.0],"size":0.8}"#).unwrap();
+                println!("old project via filled: {}", old.filled);
+                let nl = model::build_netlist(&p);
+                let (_, conn) = checks::drc(&p, &nl);
+                let dir = std::env::temp_dir().join("ferriscad-filled-via-test");
+                let out = dir.join("f.kicad_pro");
+                kicad_export::export(&p, &nl, &conn, &out).unwrap();
+                let k = kicad::import(&out).unwrap().project;
+                println!("KiCad round-trip: {:?}", k.vias.iter().map(|v| v.filled).collect::<Vec<_>>());
+                jlc::export(&p, &conn, &dir.join("jlc")).unwrap().notes.iter().filter(|n| n.contains("filled")).for_each(|n| println!("note: {}", n));
+                return Ok(());
+            }
             "--reload-test" => {
                 let path = std::env::temp_dir().join("ferriscad-reload-test.fcad");
                 let path_s = path.to_string_lossy().to_string();
@@ -419,13 +599,13 @@ fn main() -> eframe::Result<()> {
                 let src = &args[i + 1];
                 let mut p = if src == "demo" { model::demo_project() } else { kicad::import(std::path::Path::new(src)).map(|x| x.project).unwrap_or_else(|e| panic!("{}", e)) };
                 if src == "demo" {
-                    p.texts.push(model::BoardText { text: "Test v1".into(), pos: (10.0, 5.0), size: 1.5, rot: 1, layer: model::TextLayer::SilkBack });
+                    p.texts.push(model::BoardText { text: "Test v1".into(), pos: (10.0, 5.0), size: 1.5, rot: 1, layer: model::TextLayer::SilkBack, group_id: 0 });
                     use model::{Note, NoteColor, NoteKind};
                     p.notes.push(Note { a: (60, 40), b: (60, 420), dashed: true, color: NoteColor::Gray, filled: false, ..Default::default() });
                     p.notes.push(Note { kind: NoteKind::Text, a: (90, 30), b: (90, 30), text: "POWER INPUT".into(), size: 20, filled: false, ..Default::default() });
                     p.notes.push(Note { kind: NoteKind::Box, a: (90, 440), b: (330, 520), text: "Note: R1 limits the LED current.\nCheck \"D1\" polarity.".into(), color: NoteColor::Orange, ..Default::default() });
                     p.notes.push(Note { kind: NoteKind::Box, a: (360, 60), b: (760, 400), color: NoteColor::Green, dashed: true, filled: false, ..Default::default() });
-                    p.texts.push(model::BoardText { text: "GND".into(), pos: (5.0, 8.0), size: 1.0, rot: 0, layer: model::TextLayer::Copper(model::Layer::Front) });
+                    p.texts.push(model::BoardText { text: "GND".into(), pos: (5.0, 8.0), size: 1.0, rot: 0, layer: model::TextLayer::Copper(model::Layer::Front), group_id: 0 });
                 }
                 let nl = model::build_netlist(&p);
                 let (_, conn) = checks::drc(&p, &nl);
