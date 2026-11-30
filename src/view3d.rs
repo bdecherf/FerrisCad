@@ -1,11 +1,14 @@
-//! A simple 3D view of the board, drawn in software with egui triangles: flat shading,
-//! back-face culling and depth sorting (painter's algorithm). No 3D model files needed:
-//! each part gets a body shaped from its kind and footprint.
+//! The 3D view of the board. Each part is shown with its real model when a provider has one
+//! (see `models3d`), otherwise with a body shaped from its kind and footprint.
 
 use crate::app::App;
 use crate::checks::PadItem;
 use crate::model::*;
-use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, PointerButton, Pos2, Rect, Sense, Shape, Vec2};
+use crate::models3d::{self, align, Vertex};
+use crate::render3d;
+use eframe::egui::{self, epaint::Mesh, Align2, Color32, FontId, PointerButton, Sense, Shape, Vec2};
+use eframe::egui_glow;
+use std::sync::Arc;
 
 const BOARD_T: f32 = 1.6;
 
@@ -21,29 +24,21 @@ pub struct Cam3D {
     pub show_parts: bool,
     pub show_tracks: bool,
     pub show_silk: bool,
+    /// Download and show real part models.
+    pub real_models: bool,
 }
 
 impl Default for Cam3D {
     fn default() -> Self {
-        Cam3D { yaw: -0.5, pitch: 0.95, zoom: 1.0, pan: Vec2::ZERO, show_parts: true, show_tracks: true, show_silk: true }
+        Cam3D { yaw: -0.5, pitch: 0.95, zoom: 1.0, pan: Vec2::ZERO, show_parts: true, show_tracks: true, show_silk: true, real_models: true }
     }
 }
 
 type V3 = [f32; 3];
 
-struct Tri {
-    p: [V3; 3],
-    n: V3,
-    c: Color32,
-}
-
 #[derive(Default)]
 struct Scene {
-    tris: Vec<Tri>,
-    /// Where the printed details and the part bodies start in `tris`
-    /// (before: board slab; details are kept in order; bodies are depth-sorted).
-    details_from: usize,
-    parts_from: usize,
+    vertices: Vec<Vertex>,
 }
 
 /// Board coordinates (mm, y down) to 3D world (y up).
@@ -52,9 +47,13 @@ fn w(x: f32, y: f32, z: f32) -> V3 {
 }
 
 impl Scene {
+    fn tri(&mut self, p: [V3; 3], normal: V3, c: Color32) {
+        self.vertices.extend(p.map(|pos| Vertex { pos, normal, color: [c.r(), c.g(), c.b(), 255] }));
+    }
+
     fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, n: V3, col: Color32) {
-        self.tris.push(Tri { p: [a, b, c], n, c: col });
-        self.tris.push(Tri { p: [a, c, d], n, c: col });
+        self.tri([a, b, c], n, col);
+        self.tri([a, c, d], n, col);
     }
 
     /// Axis-aligned box from board rectangle (x0,y0)-(x1,y1) and heights z0..z1.
@@ -79,7 +78,7 @@ impl Scene {
             let a = (i as f32 + 0.5) / n as f32 * std::f32::consts::TAU;
             let nrm = [a.cos(), -a.sin(), 0.0];
             self.quad(pt(i, z0), pt(i + 1, z0), pt(i + 1, z1), pt(i, z1), nrm, side);
-            self.tris.push(Tri { p: [w(cx, cy, z1), pt(i, z1), pt(i + 1, z1)], n: [0.0, 0.0, 1.0], c: top });
+            self.tri([w(cx, cy, z1), pt(i, z1), pt(i + 1, z1)], [0.0, 0.0, 1.0], top);
         }
     }
 
@@ -92,11 +91,8 @@ impl Scene {
             let am = (a0 + a1) / 2.0;
             let s = (h * h + r * r).sqrt();
             let nrm = [am.cos() * h / s, -am.sin() * h / s, r / s];
-            self.tris.push(Tri {
-                p: [w(cx + r * a0.cos(), cy + r * a0.sin(), z0), w(cx + r * a1.cos(), cy + r * a1.sin(), z0), w(cx, cy, z0 + h)],
-                n: nrm,
-                c: col,
-            });
+            let p = [w(cx + r * a0.cos(), cy + r * a0.sin(), z0), w(cx + r * a1.cos(), cy + r * a1.sin(), z0), w(cx, cy, z0 + h)];
+            self.tri(p, nrm, col);
         }
     }
 
@@ -118,9 +114,9 @@ impl Scene {
             let (p0, p1) = (w(cx + r * a0.cos(), cy + r * a0.sin(), z), w(cx + r * a1.cos(), cy + r * a1.sin(), z));
             let c = w(cx, cy, z);
             if up {
-                self.tris.push(Tri { p: [c, p0, p1], n: [0.0, 0.0, 1.0], c: col });
+                self.tri([c, p0, p1], [0.0, 0.0, 1.0], col);
             } else {
-                self.tris.push(Tri { p: [c, p1, p0], n: [0.0, 0.0, -1.0], c: col });
+                self.tri([c, p1, p0], [0.0, 0.0, -1.0], col);
             }
         }
     }
@@ -308,7 +304,6 @@ fn build_scene(app: &App, zones: &crate::pcb::ZoneTris) -> Scene {
         sc.quad(w(a.0, a.1, 0.0), w(c.0, c.1, 0.0), w(c.0, c.1, BOARD_T), w(a.0, a.1, BOARD_T), nrm[i], edge);
     }
     let top = BOARD_T + 0.01;
-    sc.details_from = sc.tris.len();
     // Tracks (copper under the solder mask looks lighter green).
     if cam.show_tracks {
         let under = Color32::from_rgb(52, 140, 72);
@@ -334,7 +329,7 @@ fn build_scene(app: &App, zones: &crate::pcb::ZoneTris) -> Scene {
                 // Face the viewer whatever the winding of the source polygon.
                 let ccw = (t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[1].1 - t[0].1) * (t[2].0 - t[0].0) < 0.0;
                 let p = if ccw == up { p } else { [p[0], p[2], p[1]] };
-                sc.tris.push(Tri { p, n: [0.0, 0.0, if up { 1.0 } else { -1.0 }], c: under });
+                sc.tri(p, [0.0, 0.0, if up { 1.0 } else { -1.0 }], under);
             }
         }
     }
@@ -349,7 +344,7 @@ fn build_scene(app: &App, zones: &crate::pcb::ZoneTris) -> Scene {
                 // Face the viewer whatever the winding of the triangle.
                 let ccw = (t[1].0 - t[0].0) * (t[2].1 - t[0].1) - (t[1].1 - t[0].1) * (t[2].0 - t[0].0) < 0.0;
                 let q = if ccw == up { q } else { [q[0], q[2], q[1]] };
-                sc.tris.push(Tri { p: q, n: [0.0, 0.0, if up { 1.0 } else { -1.0 }], c: Color32::from_rgb(52, 140, 72) });
+                sc.tri(q, [0.0, 0.0, if up { 1.0 } else { -1.0 }], Color32::from_rgb(52, 140, 72));
             }
         }
     }
@@ -430,21 +425,63 @@ fn build_scene(app: &App, zones: &crate::pcb::ZoneTris) -> Scene {
             }
         }
     }
-    // Part bodies.
-    sc.parts_from = sc.tris.len();
-    if cam.show_parts {
-        for (ci, c) in p.components.iter().enumerate() {
-            if !c.has_fp() {
-                continue;
-            }
-            let pads: Vec<&PadItem> = app.conn.pads.iter().filter(|x| x.ci == ci).collect();
-            add_part(&mut sc, c, &pads);
-        }
-    }
     sc
 }
 
+/// The pads of a part in its own footprint frame, to line a model up with them.
+pub fn part_pads(c: &Component) -> Vec<align::PartPad> {
+    let mut out = vec![];
+    for p in c.info().pins.iter().filter(|p| !p.pad.is_empty()) {
+        let extra = p.extra.iter().map(|e| (e.pos, e.back && !e.tht));
+        for (pos, back_smd) in std::iter::once((p.pad_pos, p.back && !p.tht)).chain(extra) {
+            out.push(align::PartPad { number: p.pad.clone(), pos, back_smd });
+        }
+    }
+    out
+}
+
+/// Transform from the model frame to the world, for a model placed on a part.
+fn model_transform(c: &Component, at: &align::Placement) -> [f32; 16] {
+    let world = |m: V3| {
+        let r = rot_f(at.apply((m[0], m[1])), c.pcb_rot);
+        let z = if at.back { -m[2] } else { BOARD_T + m[2] };
+        w(c.pcb_pos.0 + r.0, c.pcb_pos.1 + r.1, z)
+    };
+    let o = world([0.0; 3]);
+    let axis = |m: V3| -> V3 {
+        let q = world(m);
+        [q[0] - o[0], q[1] - o[1], q[2] - o[2]]
+    };
+    let (x, y, z) = (axis([1.0, 0.0, 0.0]), axis([0.0, 1.0, 0.0]), axis([0.0, 0.0, 1.0]));
+    [x[0], x[1], x[2], 0.0, y[0], y[1], y[2], 0.0, z[0], z[1], z[2], 0.0, o[0], o[1], o[2], 1.0]
+}
+
 impl App {
+    /// Add every part: its real model if there is one that fits, else the simple shape.
+    fn add_parts(&mut self, sc: &mut Scene, ctx: &egui::Context) -> Vec<render3d::Instance> {
+        let mut instances = vec![];
+        for (ci, c) in self.project.components.iter().enumerate() {
+            if !c.has_fp() {
+                continue;
+            }
+            if self.cam3d.real_models {
+                let wake = || {
+                    let ctx = ctx.clone();
+                    Box::new(move || ctx.request_repaint()) as Box<dyn Fn() + Send>
+                };
+                if let models3d::State::Ready { model, .. } = self.models3d.get(&models3d::Query::of(c), wake) {
+                    if let Some(at) = align::fit(&model, &part_pads(c)) {
+                        instances.push(render3d::Instance { transform: model_transform(c, &at), model });
+                        continue;
+                    }
+                }
+            }
+            let pads: Vec<&PadItem> = self.conn.pads.iter().filter(|x| x.ci == ci).collect();
+            add_part(sc, c, &pads);
+        }
+        instances
+    }
+
     pub fn view3d_canvas(&mut self, ui: &mut egui::Ui) {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
@@ -477,80 +514,52 @@ impl App {
             }
         }
         if resp.double_clicked() {
-            self.cam3d = Cam3D { show_parts: self.cam3d.show_parts, show_tracks: self.cam3d.show_tracks, show_silk: self.cam3d.show_silk, ..Default::default() };
+            let c = self.cam3d;
+            self.cam3d = Cam3D { show_parts: c.show_parts, show_tracks: c.show_tracks, show_silk: c.show_silk, real_models: c.real_models, ..Default::default() };
         }
 
         let zones = crate::pcb::zone_triangles(self);
-        let scene = build_scene(self, &zones);
+        self.models3d.poll();
+        let mut scene = build_scene(self, &zones);
+        let instances = if self.cam3d.show_parts { self.add_parts(&mut scene, ui.ctx()) } else { vec![] };
         let b = &self.project.board;
         let center = [(b.x0 + b.x1) / 2.0, -(b.y0 + b.y1) / 2.0, BOARD_T / 2.0];
         let diag = ((b.x1 - b.x0).powi(2) + (b.y1 - b.y0).powi(2)).sqrt().max(10.0);
         let cam = self.cam3d;
         let (sy, cy) = cam.yaw.sin_cos();
         let (sp, cp) = cam.pitch.sin_cos();
-        let rot = |v: V3| -> V3 {
-            let x = v[0] * cy - v[1] * sy;
-            let y = v[0] * sy + v[1] * cy;
-            [x, y * cp + v[2] * sp, -y * sp + v[2] * cp]
-        };
         let dist = diag * 2.2;
-        let f = rect.width().min(rect.height()) * 0.95 * dist / diag * cam.zoom;
-        let origin = rect.center() + cam.pan;
-        let project = |v: V3| -> (Pos2, f32) {
-            let r = rot([v[0] - center[0], v[1] - center[1], v[2] - center[2]]);
-            let s = f / (dist - r[2]).max(1.0);
-            (origin + Vec2::new(r[0] * s, -r[1] * s), r[2])
-        };
         let light = {
             let l = [-0.35f32, 0.45, 1.0];
             let n = (l[0] * l[0] + l[1] * l[1] + l[2] * l[2]).sqrt();
             [l[0] / n, l[1] / n, l[2] / n]
         };
-        // Seen from below, the board covers the parts on its top side.
-        let top_visible = rot([0.0, 0.0, 1.0])[2] > 0.0;
-        let mut drawn: Vec<(u8, f32, [Pos2; 3], Color32)> = Vec::with_capacity(scene.tris.len());
-        for (ti, t) in scene.tris.iter().enumerate() {
-            let pass: u8 = if ti < scene.details_from {
-                0
-            } else if ti < scene.parts_from {
-                1
-            } else {
-                2
-            };
-            if pass == 2 && !top_visible {
-                continue;
-            }
-            let n = rot(t.n);
-            if n[2] <= 0.0 {
-                continue; // facing away
-            }
-            let (a, za) = project(t.p[0]);
-            let (b2, zb) = project(t.p[1]);
-            let (c, zc) = project(t.p[2]);
-            let shade = 0.38 + 0.62 * (n[0] * light[0] + n[1] * light[1] + n[2] * light[2]).max(0.0);
-            let col = Color32::from_rgb(
-                (t.c.r() as f32 * shade).min(255.0) as u8,
-                (t.c.g() as f32 * shade).min(255.0) as u8,
-                (t.c.b() as f32 * shade).min(255.0) as u8,
-            );
-            // Printed details keep their order (pads before holes); the rest sorts by depth.
-            let depth = if pass == 1 { 0.0 } else { (za + zb + zc) / 3.0 };
-            drawn.push((pass, depth, [a, b2, c], col));
+        let view = render3d::View {
+            // Turn around the vertical axis, then tilt; one column per line.
+            rotation: [cy, sy * cp, -sy * sp, -sy, cy * cp, -cy * sp, 0.0, sp, cp],
+            center,
+            dist,
+            // Room for parts standing out of the board and for models far off it.
+            radius: diag + 60.0,
+            focal: rect.width().min(rect.height()) * 0.95 * dist / diag * cam.zoom,
+            pan: [cam.pan.x, cam.pan.y],
+            size: [rect.width().max(1.0), rect.height().max(1.0)],
+            light,
+        };
+        let triangles = scene.vertices.len() / 3 + instances.iter().map(|i| i.model.triangles()).sum::<usize>();
+        let renderer = self.renderer3d.clone();
+        let vertices = scene.vertices;
+        painter.add(egui::PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(move |_, p| {
+                if let Ok(mut r) = renderer.lock() {
+                    r.paint(p.gl(), &view, &vertices, &instances);
+                }
+            })),
+        });
+        if let Some(e) = self.renderer3d.lock().ok().and_then(|r| r.error().map(String::from)) {
+            painter.text(rect.center(), Align2::CENTER_CENTER, format!("The 3D view can't start: {}", e), FontId::proportional(14.0), Color32::WHITE);
         }
-        // Board, then printed details, then parts far-to-near (painter's algorithm).
-        drawn.sort_by(|x, y| x.0.cmp(&y.0).then(x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal)));
-        let mut mesh = Mesh::default();
-        for (_, _, p, col) in &drawn {
-            let i = mesh.vertices.len() as u32;
-            for q in p {
-                mesh.colored_vertex(*q, *col);
-            }
-            mesh.add_triangle(i, i + 1, i + 2);
-            if mesh.vertices.len() > 60000 {
-                painter.add(Shape::mesh(std::mem::take(&mut mesh)));
-            }
-        }
-        painter.add(Shape::mesh(mesh));
 
         // Caption.
         let lp = rect.left_top() + Vec2::new(10.0, 8.0);
@@ -562,9 +571,8 @@ impl App {
             FontId::proportional(12.0),
             Color32::from_rgb(170, 176, 196),
         );
-        let _ = Rect::NOTHING;
         if resp.hovered() {
-            self.hover_info = format!("{} triangles drawn", drawn.len());
+            self.hover_info = format!("{} triangles drawn", triangles);
         }
     }
 
@@ -584,15 +592,60 @@ impl App {
         ui.checkbox(&mut self.cam3d.show_parts, "Show parts");
         ui.checkbox(&mut self.cam3d.show_tracks, "Show tracks");
         ui.checkbox(&mut self.cam3d.show_silk, "Show silkscreen");
+        ui.checkbox(&mut self.cam3d.real_models, "Real part models")
+            .on_hover_text("Downloaded once, then kept on this computer. Parts without a model keep a simple shape.");
         ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new("Parts are drawn as simple shapes from their footprint; copper zones and inner layers aren't shown.")
-                .small()
-                .color(Color32::GRAY),
-        );
+        let small = |t: &str| egui::RichText::new(t).small().color(Color32::GRAY);
+        if self.cam3d.real_models {
+            let loading = self.models3d.loading();
+            if loading > 0 {
+                ui.label(small(&format!("Loading {} model(s)…", loading)));
+            }
+            if let Some(e) = self.models3d.failure().map(String::from) {
+                ui.label(small(&format!("Some models couldn't be loaded. {}", e)));
+                if ui.button("Try again").clicked() {
+                    self.models3d.retry();
+                }
+            }
+            for p in models3d::providers::all() {
+                ui.label(small(p.license()));
+            }
+        }
+        ui.label(small("Inner layers aren't shown."));
     }
 }
 
 fn col_none() -> Color32 {
     Color32::TRANSPARENT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models3d::{Model, RefPad};
+
+    /// A model's pads must land on the part's pads in the world, however the part is turned.
+    #[test]
+    fn model_pads_land_on_part_pads() {
+        let mut p = Project::default();
+        let id = p.add_component(Kind::Npn, (200, 200), 0);
+        let i = p.find(id).unwrap();
+        let c = &mut p.components[i];
+        c.pcb_pos = (12.0, 7.0);
+        let pads = c.info().pins.iter().map(|q| RefPad { number: q.pad.clone(), pos: q.pad_pos }).collect();
+        let model = Model { vertices: vec![], pads, tolerance: 0.01 };
+        for rot in 0..4 {
+            c.pcb_rot = rot;
+            let at = align::fit(&model, &part_pads(c)).unwrap();
+            let m = model_transform(c, &at);
+            for (pin, pad) in c.info().pins.iter().zip(&model.pads) {
+                let x = m[0] * pad.pos.0 + m[4] * pad.pos.1 + m[12];
+                let y = m[1] * pad.pos.0 + m[5] * pad.pos.1 + m[13];
+                let want = c.pad_pos(pin);
+                let want = w(want.0, want.1, BOARD_T);
+                assert!((x - want[0]).hypot(y - want[1]) < 1e-3, "rotation {}", rot);
+                assert!((m[14] - BOARD_T).abs() < 1e-3);
+            }
+        }
+    }
 }

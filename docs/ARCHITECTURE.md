@@ -289,23 +289,70 @@ Dans l'interface : champ « ONLINE LIBRARY (KiCad) » au-dessus de la liste des 
   (`-In1_Cu.g2`, `-In2_Cu.g3`… comme KiCad).
 - Une piste sur une couche que la carte n'a plus est signalée par le DRC.
 
-## 7 quinquies. Vue 3D (`view3d.rs`)
+## 7 quinquies. Vue 3D (`view3d.rs`, `render3d.rs`, `models3d/`)
 
-Rendu logiciel, sans moteur 3D : la scène est une liste de triangles (position, normale,
-couleur) dessinés comme un maillage egui.
+1. **Scène** reconstruite à chaque image : plaque de 1,6 mm (vernis vert, tranche FR4),
+   pistes et zones sous vernis, pastilles dorées, trous, vias, sérigraphie, textes.
+2. **Pièces** : le modèle réel quand une source en fournit un qui correspond aux pastilles,
+   sinon un **corps simple** déduit du type et de l'empreinte (`add_part`). La case
+   « Real part models » désactive les modèles.
+3. **Caméra** orbitale (`Cam3D` : lacet, inclinaison, zoom, décalage) et perspective.
+4. **Affichage** (`render3d.rs`) : OpenGL via un `PaintCallback` d'egui, avec tampon de
+   profondeur (`depth_buffer: 24`). La scène est envoyée à chaque image ; chaque modèle est
+   envoyé une seule fois, puis placé par une matrice.
 
-1. **Scène** reconstruite à chaque image (quelques milliers de triangles) : plaque de
-   1,6 mm (vernis vert, tranche FR4), pistes sous vernis, pastilles dorées, trous, vias,
-   contours de sérigraphie, puis un **corps simple par pièce** déduit de son type et de son
-   empreinte (CMS à deux pastilles avec embouts métalliques, boîtiers à pattes, TO-220 debout
-   avec languette, LED et condensateurs chimiques cylindriques, pile, bouton, barrette…).
-2. **Caméra** orbitale (`Cam3D` : lacet, inclinaison, zoom, décalage) et perspective.
-3. **Affichage** : élimination des faces arrière, éclairage plat (lambertien), puis
-   algorithme du peintre en trois passes — plaque, détails imprimés (ordre conservé),
-   corps triés du plus loin au plus proche ; vue de dessous : les corps du dessus sont
-   masqués par la plaque.
+### Modèles 3D et sources (`models3d/`)
 
-Limites : pas de modèles STEP/VRML, zones de cuivre et couches internes non affichées.
+```text
+view3d ── Query ──> Store ──(fil de travail)──> sources, dans l'ordre ──> Model
+  │                                               └─ KiCad ──> formats::wrl
+  └── align::fit (pastilles du modèle -> pastilles de la pièce) ──> render3d
+```
+
+| Fichier | Rôle |
+|---|---|
+| `mod.rs` | Contrat : `Query` (ce qui identifie une pièce), `Model` (maillage, pastilles de référence, tolérance), trait `Provider`, `Error`. |
+| `store.rs` | Recherche en arrière-plan, mémoire des réponses, nouvel essai après un échec. |
+| `align.rs` | Rotation, décalage et face (dessus/dessous) qui amènent les pastilles du modèle sur celles de la pièce ; refus au-delà de la tolérance. |
+| `formats/` | Lecteurs de formats, communs aux sources (`wrl.rs` : VRML 2.0). |
+| `providers/mod.rs` | Liste ordonnée des sources (`all`). |
+| `providers/kicad.rs` | Bibliothèques officielles KiCad. |
+
+**Repère commun** imposé à toutes les sources : millimètres, x vers la droite, **y vers le
+bas** (comme la carte), z qui s'éloigne de la carte, z = 0 à sa surface, pièce sur le dessus.
+
+**Ajouter une source** :
+
+1. Créer `providers/<nom>.rs` avec un type qui implémente `Provider` :
+   `name`, `license` (affiché dans le panneau 3D) et `find(&Query) -> Result<Model, Error>`.
+   - `find` s'exécute dans un fil de travail : il peut accéder au réseau et doit garder son
+     propre cache (préfixé par le nom de la source).
+   - `Error::NotFound` passe à la source suivante ; `Error::Unavailable` (réseau, fichier
+     abîmé) est affiché avec le bouton « Try again ».
+   - Convertir les unités et les axes vers le repère commun. Donner dans `pads` les pastilles
+     pour lesquelles le modèle a été dessiné (numéros identiques à ceux de l'empreinte) ;
+     liste vide = l'origine du modèle est celle de l'empreinte, sans rotation.
+   - Les noms venant d'un projet ne sont pas fiables : les valider avant d'en faire un chemin
+     ou une URL.
+2. Nouveau format : ajouter `formats/<format>.rs`, qui rend des `Vertex` (trois par triangle).
+3. L'ajouter dans `providers::all`, à sa place dans l'ordre de préférence.
+4. Si la source a besoin d'une autre information (MPN, valeur…), l'ajouter à `Query` et à
+   `Query::of` : deux pièces de même `Query` partagent un modèle. `lcsc` y est déjà.
+
+Avant d'ajouter une source, vérifier que ses conditions autorisent le téléchargement
+automatique.
+
+**Source KiCad** : le nom d'empreinte `Bibliothèque:Nom` (ou une empreinte intégrée, via la
+table `BUILTINS`) désigne un `.kicad_mod` ; ses lignes `(model …)` donnent le fichier,
+l'échelle, la rotation et le décalage. Le `.wrl` (unité : 2,54 mm) vient de la version
+`9.0.8` de `kicad-packages3D`, car les versions récentes ne livrent que du STEP. Tout est
+mis en cache dans `~/.cache/ferriscad/kicad-lib`.
+
+Test : `--models-test [projet]` ; tests unitaires : `cargo test`.
+
+Limites : pas de STEP ; les chemins de modèles propres à un projet KiCad importé ne sont pas
+lus ; une pièce traversante placée au dessous avec des pastilles symétriques est montrée au
+dessus ; couches internes non affichées.
 
 ---
 

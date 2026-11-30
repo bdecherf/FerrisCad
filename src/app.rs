@@ -183,6 +183,9 @@ pub struct App {
     /// Copper layers hidden in the board view.
     pub hidden_layers: Vec<Layer>,
     pub cam3d: crate::view3d::Cam3D,
+    /// Real part models for the 3D view, and what draws them.
+    pub models3d: crate::models3d::Store,
+    pub renderer3d: crate::render3d::Shared,
     /// New board text: content, size (mm) and layer.
     pub text_input: String,
     pub text_size: f32,
@@ -389,6 +392,8 @@ impl App {
             find: Default::default(),
             hidden_layers: vec![],
             cam3d: Default::default(),
+            models3d: Default::default(),
+            renderer3d: Default::default(),
             text_input: "FerrisCad".into(),
             text_size: 1.5,
             text_layer: TextLayer::SilkFront,
@@ -3088,7 +3093,7 @@ impl App {
         }
         ctx.request_repaint();
         // Wait (a little) for downloads and AI answers so the picture shows the result.
-        let busy = self.online_job.is_some() || self.pending.is_some() || self.jlc.job.is_some();
+        let busy = self.online_job.is_some() || self.pending.is_some() || self.jlc.job.is_some() || self.models3d.loading() > 0;
         let started = *self.shot_started.get_or_insert_with(std::time::Instant::now);
         if self.frame >= 120 && !self.shot_requested && (!busy || started.elapsed().as_secs() > 20) {
             self.shot_requested = true;

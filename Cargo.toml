@@ -2,6 +2,7 @@
 name = "ferriscad"
 version = "0.2.0"
 edition = "2021"
+license = "MIT"
 description = "Schematic + PCB layout editor with an AI assistant for circuit debugging"
 
 [dependencies]

@@ -22,7 +22,7 @@ FerrisCad checks your circuit while you draw it (wiring rules, board rules and a
 - **Reusable blocks** (Edit › Blocks…): select the parts of a circuit (say an nRF52840 with its decoupling), save them as a block, and insert it in any project later. The block carries its schematic (wires, labels, power symbols) and its layout (placement, tracks, vias, zones, texts). An inserted block is an independent copy you can edit freely; references are renumbered and the block arrives selected, ready to drag into place. **Edit** opens a saved block in the editor (schematic, board, checks, everything) while your project is put aside; *Save block* writes it back (a new name saves a new block), *Close* brings your project back untouched.
 - **Mounting holes**: pick **Mounting hole** (H) in the board view and click, or use *Add a hole in each corner* at a chosen distance from the edges. Presets for M2, M2.5, M3 and M4 screws (or any size), with a keep-clear circle for the screw head. Select a hole to change its size or type its exact position. Holes are non-plated; the checks report copper or parts in their way, the manufacturing files get a separate `-NPTH.drl` drill file, and they go to and come from KiCad.
 - **Board text**: write text on the front or back silkscreen or on any copper layer (back-side text is mirrored automatically). Part references are printed on the silkscreen too.
-- **3D view**: board, pads, tracks, silkscreen and simple 3D bodies for every part; orbit, zoom and pan with the mouse.
+- **3D view**: board, pads, tracks, silkscreen and the parts; orbit, zoom and pan with the mouse. Parts show their **real 3D model** from the official KiCad libraries when there is one (downloaded once, then cached), and a simple shape otherwise.
 - **Multiple selection**: box selection, Shift/Ctrl+click and Ctrl+A. Moving a group keeps wires and tracks connected.
 - **Groups**: select parts and texts (schematic text, boxes and lines; board texts), then press **Ctrl+G** (or *Group* in the properties panel or the Edit menu), for example to keep a legend with its component. Grouped items are then selected, moved, rotated and deleted together; a part's group applies on the schematic and on the board, and wiring or tracks that only join parts of the group travel with them. Double-click an item to edit it alone (moving or rotating it still takes the group). **Ctrl+Shift+G** ungroups. Groups are saved with the project (a KiCad export keeps only the grouping between parts).
 
@@ -133,6 +133,7 @@ src/
   model.rs      parts library, components, wires, tracks, layers, netlist
   sch.rs        schematic editor        pcb.rs      board editor
   view3d.rs     3D view                 multisel.rs multiple selection
+  render3d.rs   OpenGL drawing          models3d/   part models and their sources
   annot.rs      schematic annotations    font.rs     board text font
   grouping.rs   groups                   blocks.rs   reusable blocks
   fpick.rs      footprint picker         reload.rs   reload a file changed on disk
@@ -151,7 +152,7 @@ packaging/      AppImage files and build script
 ```
 
 ## Known limitations
-- 3D parts are simple shapes, not manufacturer 3D models.
+- 3D models come from the KiCad libraries only: parts without one are simple shapes, and model files referenced by your own KiCad project aren't read.
 - KiCad export writes a new, single-sheet project (sub-sheets are flattened); each part gets its own symbol drawn as in FerrisCad rather than a link to KiCad's standard libraries.
 - Board text uses FerrisCad's built-in single-line font (KiCad files keep the text, but KiCad redraws it with its own font).
 - The JLCPCB part search uses their public website catalogue, which may change without notice. JLCPCB doesn't allow other apps to place orders, so you upload the generated files on their site.
@@ -159,8 +160,10 @@ packaging/      AppImage files and build script
 
 ## Credits
 - Built with [egui / eframe](https://github.com/emilk/egui).
-- Parts downloaded from the [official KiCad libraries](https://gitlab.com/kicad/libraries) are under CC-BY-SA 4.0 with an exception for use in your designs.
+- Parts and 3D models downloaded from the [official KiCad libraries](https://gitlab.com/kicad/libraries) are under CC-BY-SA 4.0 with an exception for use in your designs.
 - FerrisCad is an independent project, not affiliated with KiCad or JLCPCB.
 
 ## License
-To be decided by the author. Add a `LICENSE` file before publishing.
+FerrisCad is released under the [MIT License](LICENSE).
+
+The license covers FerrisCad's own code. Its dependencies keep their own licenses, and the symbols, footprints and 3D models downloaded from the KiCad libraries keep theirs (see [Credits](#credits)).

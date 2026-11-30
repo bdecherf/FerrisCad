@@ -9,6 +9,7 @@ use crate::kicad::{self, Sx};
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ const API: &str = "https://gitlab.com/api/v4/projects/";
 const SYM_PROJECT: &str = "kicad%2Flibraries%2Fkicad-symbols";
 const FP_PROJECT: &str = "kicad%2Flibraries%2Fkicad-footprints";
 const SYM_RAW: &str = "https://gitlab.com/kicad/libraries/kicad-symbols/-/raw/master/";
-const FP_RAW: &str = "https://gitlab.com/kicad/libraries/kicad-footprints/-/raw/master/";
+pub(crate) const FP_RAW: &str = "https://gitlab.com/kicad/libraries/kicad-footprints/-/raw/master/";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Hit {
@@ -52,17 +53,29 @@ fn cache_dir() -> PathBuf {
         .join("kicad-lib")
 }
 
+/// Error text of a file the server doesn't have (as opposed to a server that can't be reached).
+pub(crate) const NOT_FOUND: &str = "not found in the KiCad library";
+/// Largest file accepted from the library (3D models can be several megabytes).
+const MAX_DOWNLOAD: u64 = 40 * 1024 * 1024;
+
 fn get(url: &str) -> Result<String, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(60)).build();
     match agent.get(url).set("user-agent", "FerrisCad").call() {
-        Ok(r) => r.into_string().map_err(|e| e.to_string()),
-        Err(ureq::Error::Status(404, _)) => Err("not found in the KiCad library".into()),
+        Ok(r) => {
+            let mut t = String::new();
+            r.into_reader().take(MAX_DOWNLOAD + 1).read_to_string(&mut t).map_err(|e| e.to_string())?;
+            if t.len() as u64 > MAX_DOWNLOAD {
+                return Err("the file is too large".into());
+            }
+            Ok(t)
+        }
+        Err(ureq::Error::Status(404, _)) => Err(NOT_FOUND.into()),
         Err(ureq::Error::Status(c, _)) => Err(format!("the library server answered {}", c)),
         Err(e) => Err(format!("no connection to the KiCad library ({})", e)),
     }
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
         match b {
@@ -78,7 +91,7 @@ fn cache_path(rel: &str) -> PathBuf {
 }
 
 /// Download once, then read from the cache.
-fn cached(rel: &str, url: &str) -> Result<String, String> {
+pub(crate) fn cached(rel: &str, url: &str) -> Result<String, String> {
     let path = cache_path(rel);
     if let Ok(t) = std::fs::read_to_string(&path) {
         return Ok(t);

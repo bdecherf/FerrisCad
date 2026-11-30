@@ -25,6 +25,8 @@ mod pcb;
 mod reload;
 mod sch;
 mod sim;
+mod models3d;
+mod render3d;
 mod view3d;
 
 use eframe::egui;
@@ -103,6 +105,48 @@ fn report(p: &model::Project) {
         println!("[{:?}][{}] {} fix={:?}", i.severity, i.source, i.message, i.fix);
     }
     println!("unrouted {}", conn.unrouted);
+}
+
+fn models_test(file: Option<&String>) {
+    use model::Kind::*;
+    let project = match file.map(|f| app::load_any(f)) {
+        Some(Ok((p, _))) => p,
+        Some(Err(e)) => return println!("can't open: {}", e),
+        None => {
+            let mut p = model::Project::default();
+            let kinds = [Resistor, Capacitor, CapPolarized, Inductor, Diode, Led, Npn, Nmos, OpAmp, Mcu8, Regulator, Battery, Connector2, Switch];
+            for (i, k) in kinds.into_iter().enumerate() {
+                let id = p.add_component(k, (200 + 100 * i as i32, 200), 0);
+                let ci = p.find(id).unwrap();
+                p.components[ci].pcb_pos = (8.0 + 14.0 * (i % 5) as f32, 8.0 + 13.0 * (i / 5) as f32);
+            }
+            p.board.x1 = p.board.x0 + 72.0;
+            p.board.y1 = p.board.y0 + 42.0;
+            p
+        }
+    };
+    let providers = models3d::providers::all();
+    for c in project.components.iter().filter(|c| c.has_fp()) {
+        let q = models3d::Query::of(c);
+        let result = match models3d::search(&providers, &q) {
+            models3d::State::Ready { model, provider } => match models3d::align::fit(&model, &view3d::part_pads(c)) {
+                Some(at) => {
+                    let mut b = [[f32::MAX; 3], [f32::MIN; 3]];
+                    for v in &model.vertices {
+                        for k in 0..3 {
+                            b[0][k] = b[0][k].min(v.pos[k]);
+                            b[1][k] = b[1][k].max(v.pos[k]);
+                        }
+                    }
+                    format!("OK {} triangles={} size={:.1}x{:.1} z={:.1}..{:.1} pad error={:.2} back={}", provider, model.triangles(), b[1][0] - b[0][0], b[1][1] - b[0][1], b[0][2], b[1][2], at.error, at.back)
+                }
+                None => "pads don't match: simple shape".into(),
+            },
+            models3d::State::Failed(e) => format!("failed: {}", e),
+            _ => "no model: simple shape".into(),
+        };
+        println!("{:6} {:50} {}", c.reference, q.footprint, result);
+    }
 }
 
 fn main() -> eframe::Result<()> {
@@ -757,6 +801,12 @@ fn main() -> eframe::Result<()> {
                 }
                 return Ok(());
             }
+            "--models-test" => {
+                // Look up the 3D model of one part of each built-in kind (or of the parts of a
+                // project given after it) and report how well each one fits.
+                models_test(args.get(i + 1));
+                return Ok(());
+            }
             "--selftest" => {
                 selftest();
                 return Ok(());
@@ -779,7 +829,8 @@ fn main() -> eframe::Result<()> {
         }
     }
     #[allow(unused_mut)]
-    let mut options = eframe::NativeOptions { viewport: vp, ..Default::default() };
+    // The 3D view needs a depth buffer.
+    let mut options = eframe::NativeOptions { viewport: vp, depth_buffer: 24, ..Default::default() };
     if screenshot.is_some() {
         // A hidden window gets no frame callbacks on Wayland; don't wait for them.
         options.vsync = false;
