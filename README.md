@@ -15,7 +15,7 @@ FerrisCad checks your circuit while you draw it (wiring rules, board rules and a
 ### Design
 - **Schematic editor**: built-in parts (resistors, capacitors, diodes, LEDs, transistors, MOSFETs, op-amps, regulators, microcontroller, battery, switch, connectors, power symbols), wires, net labels, rotate, duplicate, undo/redo, and a **No connect** tool (Q) to mark a pin left open on purpose.
 - **Schematic annotations**: **Line** (I) to separate the sections of a circuit, **Text box** (B) to frame a section or write notes, and **Text** (T) for titles. Choose colour, text size, dashed or filled; drag the handles to resize. They never connect anything, are read by the AI assistant, and are imported from and exported to KiCad.
-- **Via size**: set the diameter and hole of new vias under *New vias* in the board view (presets 0.8/0.4, 0.6/0.3 and 0.45/0.2 mm, or any value), resize the existing ones with one button, or select vias to change only those. Check your manufacturer's minimums before using small sizes.
+- **Via size**: set the diameter and hole of new vias under *New vias* in the board view (presets 0.8/0.4, 0.6/0.3 and 0.45/0.2 mm, or any value), resize the existing ones with one button, or select vias to change only those. Check your manufacturer's minimums before using small sizes. Vias can also be **filled & capped**, so they can sit in a solder pad.
 - **Board layout**: footprints, 45° track routing, vias, ratsnest, board outline, **2 to 16 copper layers** with per-layer visibility, filled copper zones.
 - **Copper zones**: draw a pour with the **Copper zone** tool (Z): click the corners, double-click or Enter closes it. Pick its net and layer, drag corners or the whole zone, double-click an edge to add a corner, right-click a corner to remove it. Zones imported from KiCad are shown with their outline and net. Zones you draw join their own net in the checks, and the Gerbers carve the board clearance around every other net (KiCad recalculates the exact fill with B).
 - **Footprint picker**: select a part, then *Change…* next to *Footprint* in the properties panel. Pick a common package (0402, 0603, SOIC-8, TO-92…), type a `Library:Name` from the KiCad libraries, browse the libraries, or give the path of a `.kicad_mod` file. Pads are matched to the part's pins by number; *Back to the original footprint* undoes it. The choice is saved with the project and goes to the Gerbers and the KiCad export.
@@ -28,7 +28,7 @@ FerrisCad checks your circuit while you draw it (wiring rules, board rules and a
 
 ### Checks while you work
 - **ERC**: unconnected pins, unpowered supply pins, shorted supplies, outputs fighting, LEDs without a resistor, missing decoupling capacitors, and more.
-- **DRC**: copper connectivity (including filled zones), shorts, unrouted connections, clearance (read from your KiCad project), parts outside the board.
+- **DRC**: copper connectivity (including filled zones), shorts, unrouted connections, clearance (read from your KiCad project), parts outside the board, open vias in surface-mount pads, filled vias with a hole too wide to fill (over 0.5 mm), and copper or parts in the way of mounting holes.
 - **SPICE simulation** (*📈 Simulate*, needs [ngspice](https://ngspice.sourceforge.io/): `sudo apt install ngspice`): DC operating point or voltages over time with a graph. Built-in parts use generic models. For a real part, select it, open **Simulation model**, choose the maker's `.lib`/`.mod` file, pick the model and match the pins; this is saved as KiCad's `Sim.Library`, `Sim.Name` and `Sim.Pins`. Model files are looked for at the given path, then in `<project>/spice/`, `~/.config/ferriscad/spice/` and the folders added in the window's settings. Files containing commands are refused. Parts without a usable model are listed and left out. KiCad's own `Sim.Device` models are not read.
 - **DC simulation**: voltage on every net, plus current and power in every part (resistors, diodes, LEDs, BJTs, MOSFETs, op-amps, regulators). It catches burnt LEDs, overheating resistors and regulators in dropout, and suggests a fix.
 
@@ -43,6 +43,7 @@ FerrisCad checks your circuit while you draw it (wiring rules, board rules and a
 - **KiCad export** (File › Export to KiCad…): writes `.kicad_pro`, `.kicad_sch` and `.kicad_pcb` (KiCad 8 format, opened by KiCad 8 and 9) with symbols, wires, labels, footprints, pads, tracks, vias, zones, layers and part numbers, plus a `FerrisCad` symbol library, footprint library (`FerrisCad.pretty`) and the library tables, so KiCad's ERC/DRC and netlist see exactly the connections drawn in FerrisCad. Wires are split at pins, labels and junctions, as KiCad requires.
 - **Online KiCad library**: search the official KiCad symbol libraries and add a part with its real symbol and footprint (cached locally).
 - **JLCPCB**: search their parts catalogue (stock, price, Basic/Extended), fill part numbers automatically, and generate **Gerbers + drill (ZIP), BOM and placement (CPL)** in their format, then open their order page.
+- **Pin 1 marks**: a silkscreen dot next to pin 1 (or the A1 corner of a ball grid) of polarized parts, diodes, connectors and parts with more than two pads, shown in the board view and printed in the Gerbers. The export notes any part with no free spot for its dot.
 
 ---
 
@@ -132,12 +133,17 @@ src/
   model.rs      parts library, components, wires, tracks, layers, netlist
   sch.rs        schematic editor        pcb.rs      board editor
   view3d.rs     3D view                 multisel.rs multiple selection
+  annot.rs      schematic annotations    font.rs     board text font
+  grouping.rs   groups                   blocks.rs   reusable blocks
+  fpick.rs      footprint picker         reload.rs   reload a file changed on disk
   checks.rs     ERC / DRC / copper connectivity
   find.rs       find a part (Ctrl+F)
   sim.rs        DC operating-point simulator
+  spice.rs      SPICE (ngspice) engine   spiceui.rs  simulation window and models
   ai.rs         AI providers, circuit report, change actions
   aiedit.rs     applying the AI's changes
   kicad.rs      KiCad import             online.rs   online KiCad library
+  kicad_export.rs  KiCad export
   jlc.rs        JLCPCB catalogue and manufacturing files
   jlcui.rs      JLCPCB window            filedlg.rs  file dialogs
 docs/           documentation and screenshots
@@ -149,7 +155,7 @@ packaging/      AppImage files and build script
 - KiCad export writes a new, single-sheet project (sub-sheets are flattened); each part gets its own symbol drawn as in FerrisCad rather than a link to KiCad's standard libraries.
 - Board text uses FerrisCad's built-in single-line font (KiCad files keep the text, but KiCad redraws it with its own font).
 - The JLCPCB part search uses their public website catalogue, which may change without notice. JLCPCB doesn't allow other apps to place orders, so you upload the generated files on their site.
-- The DC simulation doesn't know what your microcontroller firmware does, and doesn't simulate over time (no transient analysis yet).
+- The built-in DC simulation doesn't simulate over time (use the SPICE simulation, with ngspice, for that), and neither simulation knows what your microcontroller firmware does.
 
 ## Credits
 - Built with [egui / eframe](https://github.com/emilk/egui).
