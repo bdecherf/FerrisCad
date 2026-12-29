@@ -441,8 +441,9 @@ pub fn part_pads(c: &Component) -> Vec<align::PartPad> {
 }
 
 /// Transform from the model frame to the world, for a model placed on a part.
-fn model_transform(c: &Component, at: &align::Placement) -> [f32; 16] {
+fn model_transform(c: &Component, at: &align::Placement, adjust: &ModelAdjust) -> [f32; 16] {
     let world = |m: V3| {
+        let m = adjust.apply(m);
         let r = rot_f(at.apply((m[0], m[1])), c.pcb_rot);
         let z = if at.back { -m[2] } else { BOARD_T + m[2] };
         w(c.pcb_pos.0 + r.0, c.pcb_pos.1 + r.1, z)
@@ -460,6 +461,7 @@ impl App {
     /// Add every part: its real model if there is one that fits, else the simple shape.
     fn add_parts(&mut self, sc: &mut Scene, ctx: &egui::Context) -> Vec<render3d::Instance> {
         let mut instances = vec![];
+        let dir = self.spice_project_dir();
         for (ci, c) in self.project.components.iter().enumerate() {
             if !c.has_fp() {
                 continue;
@@ -469,9 +471,10 @@ impl App {
                     let ctx = ctx.clone();
                     Box::new(move || ctx.request_repaint()) as Box<dyn Fn() + Send>
                 };
-                if let models3d::State::Ready { model, .. } = self.models3d.get(&models3d::Query::of(c), wake) {
+                if let models3d::State::Ready { model, .. } = self.models3d.get(&models3d::Query::of(c, dir.clone()), wake) {
                     if let Some(at) = align::fit(&model, &part_pads(c)) {
-                        instances.push(render3d::Instance { transform: model_transform(c, &at), model });
+                        let adjust = model.file.as_ref().and_then(|f| self.project.model_adjust.get(f)).cloned().unwrap_or_default();
+                        instances.push(render3d::Instance { transform: model_transform(c, &at, &adjust), model });
                         continue;
                     }
                 }
@@ -594,6 +597,9 @@ impl App {
         ui.checkbox(&mut self.cam3d.show_silk, "Show silkscreen");
         ui.checkbox(&mut self.cam3d.real_models, "Real part models")
             .on_hover_text("Downloaded once, then kept on this computer. Parts without a model keep a simple shape.");
+        if self.cam3d.real_models {
+            self.models_folder_ui(ui);
+        }
         ui.add_space(4.0);
         let small = |t: &str| egui::RichText::new(t).small().color(Color32::GRAY);
         if self.cam3d.real_models {
@@ -608,7 +614,7 @@ impl App {
                 }
             }
             for p in models3d::providers::all() {
-                ui.label(small(p.license()));
+                ui.add(egui::Label::new(egui::RichText::new(p.license()).small().color(Color32::GRAY)).wrap());
             }
         }
         ui.label(small("Inner layers aren't shown."));
@@ -633,11 +639,11 @@ mod tests {
         let c = &mut p.components[i];
         c.pcb_pos = (12.0, 7.0);
         let pads = c.info().pins.iter().map(|q| RefPad { number: q.pad.clone(), pos: q.pad_pos }).collect();
-        let model = Model { vertices: vec![], pads, tolerance: 0.01 };
+        let model = Model { vertices: vec![], pads, tolerance: 0.01, file: None };
         for rot in 0..4 {
             c.pcb_rot = rot;
             let at = align::fit(&model, &part_pads(c)).unwrap();
-            let m = model_transform(c, &at);
+            let m = model_transform(c, &at, &ModelAdjust::default());
             for (pin, pad) in c.info().pins.iter().zip(&model.pads) {
                 let x = m[0] * pad.pos.0 + m[4] * pad.pos.1 + m[12];
                 let y = m[1] * pad.pos.0 + m[5] * pad.pos.1 + m[13];

@@ -26,11 +26,13 @@ pub struct Query {
     pub footprint: String,
     /// LCSC / JLCPCB part number, empty if unknown.
     pub lcsc: String,
+    /// Folder of the project, where the user's own models are.
+    pub dir: Option<std::path::PathBuf>,
 }
 
 impl Query {
-    pub fn of(c: &crate::model::Component) -> Query {
-        Query { footprint: c.info().footprint, lcsc: c.lcsc.trim().to_string() }
+    pub fn of(c: &crate::model::Component, dir: Option<std::path::PathBuf>) -> Query {
+        Query { footprint: c.info().footprint, lcsc: c.lcsc.trim().to_string(), dir }
     }
 }
 
@@ -60,6 +62,9 @@ pub struct Model {
     pub pads: Vec<RefPad>,
     /// Largest distance (mm) accepted between a model pad and the part's pad once aligned.
     pub tolerance: f32,
+    /// Name of the user's file the model was read from; the settings the user gives it (offset,
+    /// turn, size) are kept under this name. `None` for models that line up by themselves.
+    pub file: Option<String>,
 }
 
 impl Model {

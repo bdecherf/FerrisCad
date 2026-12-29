@@ -316,6 +316,7 @@ view3d ── Query ──> Store ──(fil de travail)──> sources, dans l'
 | `align.rs` | Rotation, décalage et face (dessus/dessous) qui amènent les pastilles du modèle sur celles de la pièce ; refus au-delà de la tolérance. |
 | `formats/` | Lecteurs de formats, communs aux sources (`wrl.rs` : VRML 2.0). |
 | `providers/mod.rs` | Liste ordonnée des sources (`all`). |
+| `providers/local.rs` | Modèles de l'utilisateur : dossier `3dmodels` du projet. |
 | `providers/kicad.rs` | Bibliothèques officielles KiCad. |
 
 **Repère commun** imposé à toutes les sources : millimètres, x vers la droite, **y vers le
@@ -348,10 +349,21 @@ l'échelle, la rotation et le décalage. Le `.wrl` (unité : 2,54 mm) vient de l
 `9.0.8` de `kicad-packages3D`, car les versions récentes ne livrent que du STEP. Tout est
 mis en cache dans `~/.cache/ferriscad/kicad-lib`.
 
+**Source locale** (`providers/local.rs`, interface dans `model3dui.rs`) : fichiers `.wrl` du
+dossier `3dmodels` à côté du projet, cherchés par numéro LCSC (`C8445.wrl`) puis par nom
+d'empreinte, sans tenir compte de la casse ; ils passent avant ceux de KiCad. Un fichier ne
+dit rien des pastilles : l'origine du fichier est celle de la pièce. L'utilisateur règle donc,
+dans les propriétés de la pièce, un décalage, des rotations et une taille
+(`ModelAdjust`, enregistrés dans `Project::model_adjust` sous le **nom du fichier** : toutes
+les pièces qui l'utilisent les partagent ; `Model::file` donne ce nom). Ils s'appliquent au
+dessin (`model_transform`), pas au modèle, qui reste partagé. Unité des fichiers : 2,54 mm,
+comme ceux de KiCad (« Millimetres » = × 0,3937). Le bouton « Reload models » vide les
+réponses de `Store` pour relire le dossier.
+
 Test : `--models-test [projet]` ; tests unitaires : `cargo test`.
 
-Limites : pas de STEP ; les chemins de modèles propres à un projet KiCad importé ne sont pas
-lus ; une pièce traversante placée au dessous avec des pastilles symétriques est montrée au
+Limites : pas de STEP ni d'OBJ (seulement VRML) ; les chemins de modèles propres à un projet
+KiCad importé ne sont pas lus ; une pièce traversante placée au dessous avec des pastilles symétriques est montrée au
 dessus ; couches internes non affichées.
 
 ---

@@ -85,6 +85,16 @@ impl Store {
         }
     }
 
+    /// What is known about a query, without starting a search.
+    pub fn peek(&self, query: &Query) -> Option<&State> {
+        self.states.get(query)
+    }
+
+    /// Forget every answer, so that the files are read again (a model was added or changed).
+    pub fn reload(&mut self) {
+        self.states.clear();
+    }
+
     pub fn loading(&self) -> usize {
         self.states.values().filter(|s| matches!(s, State::Loading)).count()
     }

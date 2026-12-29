@@ -25,6 +25,7 @@ mod pcb;
 mod reload;
 mod sch;
 mod sim;
+mod model3dui;
 mod models3d;
 mod render3d;
 mod view3d;
@@ -126,8 +127,9 @@ fn models_test(file: Option<&String>) {
         }
     };
     let providers = models3d::providers::all();
+    let dir = file.and_then(|f| std::path::Path::new(f).canonicalize().ok()).map(|p| if p.is_dir() { p } else { p.parent().map(|d| d.to_path_buf()).unwrap_or_default() });
     for c in project.components.iter().filter(|c| c.has_fp()) {
-        let q = models3d::Query::of(c);
+        let q = models3d::Query::of(c, dir.clone());
         let result = match models3d::search(&providers, &q) {
             models3d::State::Ready { model, provider } => match models3d::align::fit(&model, &view3d::part_pads(c)) {
                 Some(at) => {

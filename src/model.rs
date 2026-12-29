@@ -1220,6 +1220,49 @@ pub struct Project {
     /// Mounting holes in the board.
     #[serde(default)]
     pub holes: Vec<Hole>,
+    /// Placement of the user's own 3D model files, by file name: every part using the file
+    /// shares it.
+    #[serde(default)]
+    pub model_adjust: std::collections::BTreeMap<String, ModelAdjust>,
+}
+
+/// How a 3D model file the user supplied sits on its part. The model is resized, turned about
+/// the part's X, then Y, then Z axes, and finally moved. Axes are those of the board view:
+/// X to the right, Y down, Z up from the board; a positive turn about Z is clockwise seen from
+/// above.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ModelAdjust {
+    /// Millimetres.
+    #[serde(default)]
+    pub offset: [f32; 3],
+    /// Degrees.
+    #[serde(default)]
+    pub turn: [f32; 3],
+    /// Multiplier on the size the model has when read as KiCad units (1 = as is).
+    #[serde(default = "one")]
+    pub size: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl Default for ModelAdjust {
+    fn default() -> Self {
+        ModelAdjust { offset: [0.0; 3], turn: [0.0; 3], size: 1.0 }
+    }
+}
+
+impl ModelAdjust {
+    /// A point of the model (mm, board axes) once resized, turned and moved.
+    pub fn apply(&self, v: [f32; 3]) -> [f32; 3] {
+        let mut v = v.map(|c| c * self.size);
+        for (axis, (a, b)) in [(0, (1, 2)), (1, (2, 0)), (2, (0, 1))] {
+            let (s, c) = self.turn[axis].to_radians().sin_cos();
+            (v[a], v[b]) = (v[a] * c - v[b] * s, v[a] * s + v[b] * c);
+        }
+        std::array::from_fn(|i| v[i] + self.offset[i])
+    }
 }
 
 impl Project {
@@ -1740,4 +1783,29 @@ pub fn demo_project() -> Project {
     route(&mut p, ("R1", "2"), ("D1", "A"), false, Layer::Front);
     route(&mut p, ("BT1", "+"), ("SW1", "2"), false, Layer::Back);
     p
+}
+
+#[cfg(test)]
+mod adjust_tests {
+    use super::*;
+
+    #[test]
+    fn adjust_resizes_turns_then_moves() {
+        let a = ModelAdjust { offset: [1.0, 2.0, 3.0], turn: [0.0, 0.0, 90.0], size: 2.0 };
+        let p = a.apply([1.0, 0.0, 1.0]);
+        // Size ×2 gives (2, 0, 2); a quarter turn about Z gives (0, 2, 2); then the move.
+        assert!((p[0] - 1.0).abs() < 1e-5 && (p[1] - 4.0).abs() < 1e-5 && (p[2] - 5.0).abs() < 1e-5, "{:?}", p);
+        assert_eq!(ModelAdjust::default().apply([1.5, -2.0, 3.0]), [1.5, -2.0, 3.0]);
+    }
+
+    #[test]
+    fn projects_saved_before_the_setting_still_open() {
+        let json = serde_json::to_string(&Project::default()).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("model_adjust");
+        let p: Project = serde_json::from_value(v).unwrap();
+        assert!(p.model_adjust.is_empty());
+        let a: ModelAdjust = serde_json::from_str("{}").unwrap();
+        assert_eq!(a, ModelAdjust::default());
+    }
 }

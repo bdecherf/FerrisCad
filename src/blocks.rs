@@ -148,6 +148,7 @@ impl Block {
             texts: self.texts.clone(),
             notes: self.notes.clone(),
             holes: self.holes.clone(),
+            model_adjust: Default::default(),
         }
     }
 

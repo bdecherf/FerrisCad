@@ -2088,6 +2088,7 @@ impl App {
                     }
                 });
                 self.model_properties(ui, id);
+                self.model3d_properties(ui, id);
                 if let Some(v) = flip {
                     self.set_value(id, v);
                 }

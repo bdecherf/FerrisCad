@@ -121,7 +121,7 @@ impl Provider for KiCad {
         }
         let pads = kicad::footprint_geometry(&fp, 0.0, &|_| String::new()).0;
         let pads = pads.into_iter().map(|p| RefPad { number: p.number, pos: p.pos }).collect();
-        Ok(Model { vertices, pads, tolerance })
+        Ok(Model { vertices, pads, tolerance, file: None })
     }
 }
 

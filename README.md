@@ -22,7 +22,7 @@ FerrisCad checks your circuit while you draw it (wiring rules, board rules and a
 - **Reusable blocks** (Edit › Blocks…): select the parts of a circuit (say an nRF52840 with its decoupling), save them as a block, and insert it in any project later. The block carries its schematic (wires, labels, power symbols) and its layout (placement, tracks, vias, zones, texts). An inserted block is an independent copy you can edit freely; references are renumbered and the block arrives selected, ready to drag into place. **Edit** opens a saved block in the editor (schematic, board, checks, everything) while your project is put aside; *Save block* writes it back (a new name saves a new block), *Close* brings your project back untouched.
 - **Mounting holes**: pick **Mounting hole** (H) in the board view and click, or use *Add a hole in each corner* at a chosen distance from the edges. Presets for M2, M2.5, M3 and M4 screws (or any size), with a keep-clear circle for the screw head. Select a hole to change its size or type its exact position. Holes are non-plated; the checks report copper or parts in their way, the manufacturing files get a separate `-NPTH.drl` drill file, and they go to and come from KiCad.
 - **Board text**: write text on the front or back silkscreen or on any copper layer (back-side text is mirrored automatically). Part references are printed on the silkscreen too.
-- **3D view**: board, pads, tracks, silkscreen and the parts; orbit, zoom and pan with the mouse. Parts show their **real 3D model** from the official KiCad libraries when there is one (downloaded once, then cached), and a simple shape otherwise.
+- **3D view**: board, pads, tracks, silkscreen and the parts; orbit, zoom and pan with the mouse. Parts show their **real 3D model** from the official KiCad libraries when there is one (downloaded once, then cached), and a simple shape otherwise. You can use your own models too: see [Your own 3D models](#your-own-3d-models).
 - **Multiple selection**: box selection, Shift/Ctrl+click and Ctrl+A. Moving a group keeps wires and tracks connected.
 - **Groups**: select parts and texts (schematic text, boxes and lines; board texts), then press **Ctrl+G** (or *Group* in the properties panel or the Edit menu), for example to keep a legend with its component. Grouped items are then selected, moved, rotated and deleted together; a part's group applies on the schematic and on the board, and wiring or tracks that only join parts of the group travel with them. Double-click an item to edit it alone (moving or rotating it still takes the group). **Ctrl+Shift+G** ungroups. Groups are saved with the project (a KiCad export keeps only the grouping between parts).
 
@@ -120,6 +120,26 @@ On first start, FerrisCad uses **Claude Code** automatically if it is installed 
 
 ---
 
+## Your own 3D models
+
+For a part the KiCad libraries don't have, put a VRML file (`.wrl`) in a `3dmodels` folder next to your project file (the 3D panel shows the exact path and can create the folder).
+
+1. Name the file after the part's **JLCPCB/LCSC number** (`C8445.wrl`) or its **footprint name** (`PinHeader_1x02_P2.54mm_Vertical.wrl`); case doesn't matter. A file of yours wins over the library model.
+2. Click **Reload models** in the 3D panel.
+3. If the model is too big, too small or in the wrong place, select the part, open **3D model** in its properties and set **Move**, **Turn** and **Size**. *Millimetres* is for files drawn in mm (KiCad's own are in units of 0.1 inch), *Center on pads* and *Put on the board* do the rest. The settings are saved with the project and shared by every part using the same file.
+
+Only `.wrl` files are read. Check the licence of a model before you share a project containing it.
+
+**Got a STEP file?** Convert it with the script in `tools/`:
+
+```sh
+uv run tools/step2wrl.py part.step -o 3dmodels/C8445.wrl
+```
+
+[uv](https://docs.astral.sh/uv/) downloads the OpenCascade bindings the first time (about 100 MB). Colours are kept, and the output uses KiCad's units, so no resizing is needed (`--units mm` writes millimetres). Without uv: `pip install "cadquery-ocp>=7.7,<7.9"` (Python 3.10 to 3.13) and run it with `python3`.
+
+---
+
 ## Documentation
 
 - **[Architecture](docs/ARCHITECTURE.md)** (in French): modules, data model, connectivity, checks, simulator, AI integration, KiCad import, online library, JLCPCB export, 3D view, build and packaging.
@@ -152,7 +172,7 @@ packaging/      AppImage files and build script
 ```
 
 ## Known limitations
-- 3D models come from the KiCad libraries only: parts without one are simple shapes, and model files referenced by your own KiCad project aren't read.
+- 3D models: only VRML (`.wrl`) files are read. Parts with no KiCad library model and no file of yours are simple shapes, and model files referenced by your own KiCad project aren't read.
 - KiCad export writes a new, single-sheet project (sub-sheets are flattened); each part gets its own symbol drawn as in FerrisCad rather than a link to KiCad's standard libraries.
 - Board text uses FerrisCad's built-in single-line font (KiCad files keep the text, but KiCad redraws it with its own font).
 - The JLCPCB part search uses their public website catalogue, which may change without notice. JLCPCB doesn't allow other apps to place orders, so you upload the generated files on their site.

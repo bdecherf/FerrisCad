@@ -96,7 +96,7 @@ mod tests {
 
     fn model() -> Model {
         let pads = PADS.iter().map(|p| RefPad { number: p.0.into(), pos: (p.1, p.2) }).collect();
-        Model { vertices: vec![], pads, tolerance: 0.1 }
+        Model { vertices: vec![], pads, tolerance: 0.1, file: None }
     }
 
     fn part(angle: f32, mirror: bool, back_smd: bool) -> Vec<PartPad> {
